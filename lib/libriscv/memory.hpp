@@ -266,9 +266,14 @@ namespace riscv
 		}
 		void reset_page_readf_handler() { this->m_page_readf_handler = default_page_read; }
 
-		// Event for writes on copy-on-write pages
+		// Copy-on-write handler. Use detach_page() or supply private writable backing.
 		void set_page_write_handler(page_write_cb_t h) { this->m_page_write_handler = h; }
 		static void default_page_write(Memory&, address_t, Page& page);
+		// Make the page writable with private backing, using its flat arena slot if available.
+		void detach_page(address_t pageno, Page& page);
+		bool is_own_arena_page(address_t pageno, const Page& page) const noexcept;
+		// The shared zero page or non-owning backing outside this machine's arena slot.
+		bool is_foreign_page(address_t pageno, const Page& page) const noexcept;
 		static const Page& default_page_read(const Memory&, address_t);
 		// NOTE: use print_and_pause() to immediately break!
 		void trap(address_t page_addr, mmio_cb_t callback);
