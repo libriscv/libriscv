@@ -500,6 +500,81 @@ TEST_CASE("Guest std::string storage states", "[Native]")
 	CppString bogus;
 	bogus.size = 32768;
 	REQUIRE_THROWS(bogus.to_view(machine, 1024));
+
+	CppString nullptr_string;
+	nullptr_string.size = 16;
+	REQUIRE_THROWS(nullptr_string.to_view(machine));
+	REQUIRE_THROWS(nullptr_string.to_string(machine));
+	nullptr_string.size = 1UL << 20;
+	REQUIRE_THROWS(nullptr_string.to_view(machine));
+	nullptr_string.size = CppString::SSO;
+	REQUIRE(nullptr_string.to_view(machine).size() == CppString::SSO);
+}
+
+TEST_CASE("Guest std::string rejects oversized inline lengths", "[Native]")
+{
+	if (is_zig()) // Requires the libstdc++ string layout.
+		return;
+
+	const auto binary = build_and_load(R"M(
+	#include <string>
+	#include <vector>
+	#include <cstring>
+	#define STRINGIFY_HELPER(x) #x
+	#define STRINGIFY(x) STRINGIFY_HELPER(x)
+
+	#define GENERATE_SYSCALL_WRAPPER(name, number) \
+		__asm__(".global " #name "\n" #name ":\n  li a7, " STRINGIFY(number) "\n  ecall\n  ret\n");
+	GENERATE_SYSCALL_WRAPPER(sys_string, 1);
+	GENERATE_SYSCALL_WRAPPER(sys_vector, 2);
+	extern "C" int sys_string(const std::string&);
+	extern "C" int sys_vector(const std::vector<std::string>&);
+
+	struct Forged { void* ptr; unsigned long size; char data[16]; };
+	static_assert(sizeof(Forged) == sizeof(std::string));
+
+	int main() {
+		std::vector<std::string> vec(4, std::string("some string that is not inline"));
+		for (auto& str : vec) {
+			Forged forged { nullptr, 16UL << 20, {} };
+			std::memcpy((void*)&str, &forged, sizeof(forged));
+		}
+		int result = sys_string(vec[0]);
+		result += sys_vector(vec);
+		// Skip destruction of the malformed string objects.
+		new (&vec) std::vector<std::string>();
+		return result;
+	})M", "-O2 -static -x c " + cwd + "/include/native_libc.h -x c++ ", true);
+
+	riscv::Machine<RISCV64> machine { binary };
+	setup_native_system_calls(machine);
+	machine.setup_linux_syscalls();
+	machine.setup_linux(
+		{"vmcall"},
+		{"LC_TYPE=C", "LC_ALL=C", "USER=root"});
+
+	machine.install_syscall_handler(1,
+	[] (riscv::Machine<RISCV64>& machine) {
+		auto [str] = machine.sysargs<CppString*>();
+		REQUIRE(str->ptr == 0);
+		REQUIRE(str->size == 16UL << 20);
+		REQUIRE_THROWS(str->to_view(machine));
+		REQUIRE_THROWS(str->to_string(machine));
+		REQUIRE_THROWS(riscv::GuestStdHash<RISCV64, CppString>::hash(machine, *str));
+		machine.set_result(1);
+	});
+	machine.install_syscall_handler(2,
+	[] (riscv::Machine<RISCV64>& machine) {
+		auto [vec] = machine.sysargs<CppVector<CppString>*>();
+		REQUIRE(vec->size() == 4);
+		REQUIRE_THROWS(vec->to_string_vector(machine));
+		for (const auto& copy : vec->to_vector(machine))
+			REQUIRE_THROWS(copy.to_view(machine));
+		machine.set_result(10);
+	});
+
+	machine.simulate(MAX_INSTRUCTIONS);
+	REQUIRE(machine.return_value<int>() == 11);
 }
 
 TEST_CASE("Guest std::hash matches libstdc++", "[Native]")
