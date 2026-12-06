@@ -724,22 +724,18 @@ TEST_CASE("C11: overlapping execute segments do not accumulate", "[Security]")
 	REQUIRE(one_copy < 10 * AREA_LEN);
 
 	uint64_t end = AREA + AREA_LEN;
-	for (size_t i = 1; i < RISCV_MAX_EXECUTE_SEGS; i++)
+	for (size_t i = 1; i < 2 * RISCV_MAX_EXECUTE_SEGS; i++)
 	{
 		machine.memory.set_page_attr(end, 0x1000, RWX);
 		execute_at(machine, end);
 		end += 0x1000;
 		REQUIRE(!machine.instruction_limit_reached());
-		REQUIRE(machine.memory.execute_segments_count() == i + 1);
+		REQUIRE(machine.memory.execute_segments_count() == 2);
 		REQUIRE(machine.memory.execute_segments_memory() < main + one_copy + one_copy / 16);
 		auto& segment = machine.memory.exec_segment_for(AREA);
 		REQUIRE(segment->exec_begin() == AREA);
 		REQUIRE(segment->exec_end() == end);
 	}
-	// Evicted slots stay taken
-	machine.memory.set_page_attr(end, 0x1000, RWX);
-	REQUIRE_THROWS_WITH(execute_at(machine, end),
-		Catch::Matchers::ContainsSubstring("Max execute segments"));
 }
 
 TEST_CASE("C11: execute segments are bounded by their memory limit", "[Security]")

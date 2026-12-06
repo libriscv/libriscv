@@ -865,6 +865,10 @@ namespace riscv
 		if (!m_main_exec_segment) {
 			return m_main_exec_segment;
 		}
+		for (auto& segment : m_exec) {
+			if (!segment)
+				return segment;
+		}
 		if (LIKELY(m_exec.size() < RISCV_MAX_EXECUTE_SEGS)) {
 			m_exec.push_back(nullptr);
 			return m_exec.back();
