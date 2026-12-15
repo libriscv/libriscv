@@ -2,7 +2,9 @@
 #include <vector>
 
 // Both RV32 and RV64 dispatches are written in assembly: amd64/dispatch_rv.nasm,
-// or arm64/dispatch_rv.S on AArch64, assembled once per width and mode. The
+// or arm64/dispatch_rv.S on AArch64, assembled once per width and mode. On
+// 32-bit ARM, arm32/dispatch_rv.S only implements RV32, and RV64 uses the
+// C++ dispatch (RVASM_RV64 is not defined). The
 // counting dispatch (prefix rvXXasmc_) is CPU::simulate and follows
 // cpu_dispatch.cpp, and the inaccurate dispatch (prefix rvXXasm_) is
 // CPU::simulate_inaccurate. The C++ threaded dispatch is still built, as
@@ -58,6 +60,14 @@
 #define RV64ASM_IF_C_RV32(...) /* */
 #define RV64ASM_IF_C_RV64(...) RISCV_FUSED_IF_C_RV64(__VA_ARGS__)
 
+// The register widths that have an assembly dispatch on this host
+#if defined(RISCV_64I) && !defined(__arm__)
+#define RVASM_RV64 1
+#endif
+#if defined(__arm__)
+#include <sys/auxv.h>
+#endif
+
 namespace riscv {
 	struct AsmDispatchContext;
 	template <int W> struct DecoderData;
@@ -85,7 +95,7 @@ extern "C" {
 #include "../fused_pairs.inc"
 #undef FUSED_PAIR
 #endif
-#ifdef RISCV_64I
+#ifdef RVASM_RV64
 	uint32_t rv64asm_dispatch(AsmDispatchContext* ctx);
 	uint32_t rv64asmc_dispatch(AsmDispatchContext* ctx);
 	extern const uint32_t rv64asm_ncopies;
@@ -109,7 +119,8 @@ extern "C" {
 
 namespace riscv {
 
-// The CTX_* offsets in dispatch_rv.nasm
+#if UINTPTR_MAX > 0xFFFFFFFFu
+// The CTX_* offsets in dispatch_rv.nasm and arm64/dispatch_rv.S
 static_assert(offsetof(AsmDispatchContext, read_boundary) == 40);
 static_assert(offsetof(AsmDispatchContext, table) == 64);
 static_assert(offsetof(AsmDispatchContext, pc) == 72);
@@ -117,6 +128,22 @@ static_assert(offsetof(AsmDispatchContext, cpu) == 80);
 static_assert(offsetof(AsmDispatchContext, counter) == 88);
 static_assert(offsetof(AsmDispatchContext, max_counter) == 96);
 static_assert(offsetof(AsmDispatchContext, enter_count) == 104);
+#else
+// The CTX_* offsets in arm32/dispatch_rv.S: 4-byte pointers
+static_assert(offsetof(AsmDispatchContext, decoder) == 4);
+static_assert(offsetof(AsmDispatchContext, begin) == 8);
+static_assert(offsetof(AsmDispatchContext, length) == 16);
+static_assert(offsetof(AsmDispatchContext, arena) == 24);
+static_assert(offsetof(AsmDispatchContext, read_boundary) == 32);
+static_assert(offsetof(AsmDispatchContext, rodata_end) == 40);
+static_assert(offsetof(AsmDispatchContext, write_boundary) == 48);
+static_assert(offsetof(AsmDispatchContext, table) == 56);
+static_assert(offsetof(AsmDispatchContext, pc) == 64);
+static_assert(offsetof(AsmDispatchContext, cpu) == 72);
+static_assert(offsetof(AsmDispatchContext, counter) == 80);
+static_assert(offsetof(AsmDispatchContext, max_counter) == 88);
+static_assert(offsetof(AsmDispatchContext, enter_count) == 96);
+#endif
 static_assert(sizeof(DecoderData<4>) == 8 && sizeof(DecoderData<8>) == 8);
 
 // table[copy * 256 + bytecode] = copy `copy` of the handler
@@ -195,6 +222,28 @@ static_assert(sizeof(DecoderData<4>) == 8 && sizeof(DecoderData<8>) == 8);
 #define ASMDISPATCH_FILL_RV64_C(P) /* */
 #endif
 
+#if defined(__arm__)
+// The 32-bit ARM handlers for these use instructions that are optional in
+// ARMv7-A: SDIV/UDIV (in ARM state) and VFMA (VFPv4). Without them, C++
+// executes the instruction (CPU::step_one).
+static bool arm32_has_idiv() {
+	static const bool has = (getauxval(AT_HWCAP) & (1u << 17)) != 0; // HWCAP_IDIVA
+	return has;
+}
+static bool arm32_has_vfpv4() {
+	static const bool has = (getauxval(AT_HWCAP) & (1u << 16)) != 0; // HWCAP_VFPv4
+	return has;
+}
+#define ASMDISPATCH_FILL_HOST(P) \
+	if (!arm32_has_idiv()) { \
+		H(RV32I_BC_OP_DIV, P##step) H(RV32I_BC_OP_DIVU, P##step) \
+		H(RV32I_BC_OP_REM, P##step) H(RV32I_BC_OP_REMU, P##step) \
+	} \
+	if (!arm32_has_vfpv4()) { H(RV32F_BC_FMADD, P##step) }
+#else
+#define ASMDISPATCH_FILL_HOST(P) /* */
+#endif
+
 #ifdef RISCV_BINARY_TRANSLATION
 #define ASMDISPATCH_FILL_TRANSLATOR(P) H(RV32I_BC_TRANSLATOR, P##translator)
 #else
@@ -261,7 +310,7 @@ static const AsmFusedHandler rv32asmc_fused_handlers[] = {
 	{ 0, nullptr } };
 #undef FUSED_PAIR
 #endif
-#ifdef RISCV_64I
+#ifdef RVASM_RV64
 #define FUSED_PAIR(name, a, b, A, B, G) RV64ASM_IF_ ## G( \
 	{ RV32I_BC_F_ ## name, rv64asm_f_ ## name },)
 static const AsmFusedHandler rv64asm_fused_handlers[] = {
@@ -291,6 +340,7 @@ struct AsmDispatch<W, COUNTING> { \
 			std::vector<void*> t(copies * 256); \
 			ASMDISPATCH_FILL(P) \
 			RV64FILL \
+			ASMDISPATCH_FILL_HOST(P) \
 			ASMDISPATCH_FILL_FUSED(P) \
 			return t; \
 		}(); \
@@ -306,7 +356,7 @@ extern "C" uint32_t P##call(AsmDispatchContext* ctx, DecoderData<W>* entry, uint
 ASMDISPATCH_DEFINE(4, false, rv32asm_, ASMDISPATCH_FILL_RV32_C(rv32asm_))
 ASMDISPATCH_DEFINE(4, true, rv32asmc_, ASMDISPATCH_FILL_RV32_C(rv32asmc_))
 #endif
-#ifdef RISCV_64I
+#ifdef RVASM_RV64
 ASMDISPATCH_DEFINE(8, false, rv64asm_, ASMDISPATCH_FILL_RV64(rv64asm_))
 ASMDISPATCH_DEFINE(8, true, rv64asmc_, ASMDISPATCH_FILL_RV64(rv64asmc_))
 #endif
@@ -319,17 +369,44 @@ static bool asm_dispatch_supported()
 	static const bool supported = __builtin_cpu_supports("bmi2")
 		&& __builtin_cpu_supports("avx") && __builtin_cpu_supports("fma");
 	return supported;
+#elif defined(__arm__)
+	// The 32-bit ARM assembly (arm32/dispatch_rv.S) needs ARMv7-A with VFP
+	// (VFPv3 is part of the armeabi-v7a ABI). The optional SDIV/UDIV and VFMA
+	// are checked when the table is filled in, see ASMDISPATCH_FILL_HOST.
+	static const bool supported = (getauxval(AT_HWCAP) & (1u << 6)) != 0; // HWCAP_VFP
+	return supported;
 #else
 	// The AArch64 assembly (arm64/dispatch_rv.S) only uses base ARMv8.0-A
 	return true;
 #endif
 }
 
+// Without a flat arena every guest load and store of the assembly falls back
+// to C++, which is slower than the C++ dispatch. On a 32-bit host the arena
+// often cannot be mapped (a memory_max that does not fit, such as the 4 GB
+// default of the CLI): measured 129 vs 335 CoreMark on a Cortex-A75.
+template <int W>
+static bool asm_dispatch_usable(const Memory<W>& mem)
+{
+#if defined(__arm__)
+	return asm_dispatch_supported() && mem.uses_flat_memory_arena();
+#else
+	(void)mem;
+	return asm_dispatch_supported();
+#endif
+}
+
+#ifdef RVASM_RV64
+static constexpr bool asm_dispatch_rv64 = true;
+#else
+static constexpr bool asm_dispatch_rv64 = false;
+#endif
+
 template <int W>
 bool CPU<W>::simulate(address_t pc, uint64_t inscounter, uint64_t maxcounter)
 {
-	if constexpr (W == 4 || W == 8) {
-		if (LIKELY(asm_dispatch_supported()))
+	if constexpr (W == 4 || (W == 8 && asm_dispatch_rv64)) {
+		if (LIKELY(asm_dispatch_usable(machine().memory)))
 			return asm_simulate<W, true, AsmDispatch<W, true>>(*this, pc, inscounter, maxcounter);
 	}
 	return this->simulate_cpp(pc, inscounter, maxcounter);
@@ -338,15 +415,20 @@ bool CPU<W>::simulate(address_t pc, uint64_t inscounter, uint64_t maxcounter)
 template <int W>
 void CPU<W>::simulate_inaccurate(address_t pc)
 {
-	if constexpr (W == 4 || W == 8) {
+	if constexpr (W == 4 || (W == 8 && asm_dispatch_rv64)) {
 		machine().set_instruction_counter(0);
 		machine().set_max_instructions(UINT64_MAX);
-		if (UNLIKELY(!asm_dispatch_supported())) {
+		if (UNLIKELY(!asm_dispatch_usable(machine().memory))) {
 			// The accurate dispatch, with a counter that never runs out
 			this->simulate_cpp(pc, 0, UINT64_MAX);
 			return;
 		}
 		asm_simulate<W, false, AsmDispatch<W, false>>(*this, pc, 0, UINT64_MAX);
+	} else if constexpr (W == 8) {
+		// RV64 on a host without an RV64 assembly dispatch (32-bit ARM)
+		machine().set_instruction_counter(0);
+		machine().set_max_instructions(UINT64_MAX);
+		this->simulate_cpp(pc, 0, UINT64_MAX);
 	} else {
 		// For 128-bit, we don't have an inaccurate dispatch
 		throw MachineException(FEATURE_DISABLED, "Inaccurate dispatch is not implemented for this CPU width");
