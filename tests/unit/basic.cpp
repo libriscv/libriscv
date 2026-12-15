@@ -1,6 +1,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 
+#include <cerrno>
 #include <libriscv/machine.hpp>
 extern std::vector<uint8_t> build_and_load(const std::string& code,
 	const std::string& args = "-O2 -static", bool cpp = false);
@@ -252,12 +253,11 @@ static void check_getrandom_size(const std::string& elf)
 	cpu.reg(REG_ARG2) = 0;
 	machine.system_call(278);
 	const auto result = machine.template return_value<int>();
-	CHECK(result > 0);
-	CHECK(result <= 257);
+	CHECK(result == -EINVAL);
 }
 
-TEST_CASE("getrandom accepts valid requests larger than "
-	"the host scratch buffer", "[LinuxSyscall]")
+TEST_CASE("getrandom rejects requests larger than the host scratch buffer",
+	"[LinuxSyscall]")
 {
 	SECTION("RV32") {
 		check_getrandom_size<RISCV32>(cwd + "/elf/newlib-rv32gb-hello-world");
