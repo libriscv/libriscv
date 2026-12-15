@@ -2,14 +2,12 @@
 #include <vector>
 
 // Both RV32 and RV64 dispatches are written in assembly: amd64/dispatch_rv.nasm,
-// or arm64/dispatch_rv.S on AArch64, assembled once per width and mode. On
-// 32-bit ARM, arm32/dispatch_rv.S only implements RV32, and RV64 uses the
-// C++ dispatch (RVASM_RV64 is not defined). The
-// counting dispatch (prefix rvXXasmc_) is CPU::simulate and follows
-// cpu_dispatch.cpp, and the inaccurate dispatch (prefix rvXXasm_) is
-// CPU::simulate_inaccurate. The C++ threaded dispatch is still built, as
-// CPU::simulate_cpp, for 128-bit and for host CPUs without the extensions
-// that the assembly uses.
+// or arm64/dispatch_rv.S on AArch64 and arm32/dispatch_rv.S on 32-bit ARM,
+// assembled once per width and mode. The counting dispatch (prefix
+// rvXXasmc_) is CPU::simulate and follows cpu_dispatch.cpp, and the
+// inaccurate dispatch (prefix rvXXasm_) is CPU::simulate_inaccurate. The C++
+// threaded dispatch is still built, as CPU::simulate_cpp, for 128-bit and for
+// host CPUs without the extensions that the assembly uses.
 
 // Handlers in dispatch_rv.nasm. Each handler symbol is an array with the
 // address of every copy (see handler replication in the assembly).
@@ -60,10 +58,6 @@
 #define RV64ASM_IF_C_RV32(...) /* */
 #define RV64ASM_IF_C_RV64(...) RISCV_FUSED_IF_C_RV64(__VA_ARGS__)
 
-// The register widths that have an assembly dispatch on this host
-#if defined(RISCV_64I) && !defined(__arm__)
-#define RVASM_RV64 1
-#endif
 #if defined(__arm__)
 #include <sys/auxv.h>
 #endif
@@ -95,7 +89,7 @@ extern "C" {
 #include "../fused_pairs.inc"
 #undef FUSED_PAIR
 #endif
-#ifdef RVASM_RV64
+#ifdef RISCV_64I
 	uint32_t rv64asm_dispatch(AsmDispatchContext* ctx);
 	uint32_t rv64asmc_dispatch(AsmDispatchContext* ctx);
 	extern const uint32_t rv64asm_ncopies;
@@ -110,6 +104,10 @@ extern "C" {
 	ASMDISPATCH_C_HANDLERS(RV64ASMC_DECLARE)
 	ASMDISPATCH_RV64_C_HANDLERS(RV64ASM_DECLARE)
 	ASMDISPATCH_RV64_C_HANDLERS(RV64ASMC_DECLARE)
+#if defined(__arm__)
+	RV64ASM_DECLARE(function_idiv)
+	RV64ASMC_DECLARE(function_idiv)
+#endif
 #define FUSED_PAIR(name, a, b, A, B, G) RV64ASM_IF_ ## G( \
 	ASMDISPATCH_DECLARE_ONE(rv64asm_, f_ ## name) ASMDISPATCH_DECLARE_ONE(rv64asmc_, f_ ## name))
 #include "../fused_pairs.inc"
@@ -240,8 +238,12 @@ static bool arm32_has_vfpv4() {
 		H(RV32I_BC_OP_REM, P##step) H(RV32I_BC_OP_REMU, P##step) \
 	} \
 	if (!arm32_has_vfpv4()) { H(RV32F_BC_FMADD, P##step) }
+// RV64: FUNCTION also executes DIVW, DIVUW, REMW and REMUW (FUNCTION_OP32)
+#define ASMDISPATCH_FILL_RV64_HOST(P) \
+	if (arm32_has_idiv()) { H(RV32I_BC_FUNCTION, P##function_idiv) }
 #else
 #define ASMDISPATCH_FILL_HOST(P) /* */
+#define ASMDISPATCH_FILL_RV64_HOST(P) /* */
 #endif
 
 #ifdef RISCV_BINARY_TRANSLATION
@@ -262,7 +264,8 @@ static bool arm32_has_vfpv4() {
 	H(RV64I_BC_OP_MULW, P##op_mulw) H(RV64I_BC_OP_ADD_UW, P##op_add_uw) \
 	H(RV64I_BC_OP_SH1ADD_UW, P##op_sh1add_uw) H(RV64I_BC_OP_SH2ADD_UW, P##op_sh2add_uw) \
 	H(RV32I_BC_LDWU, P##ldwu) H(RV32I_BC_LDD, P##ldd) H(RV32I_BC_STD, P##std) \
-	ASMDISPATCH_FILL_RV64_C(P)
+	ASMDISPATCH_FILL_RV64_C(P) \
+	ASMDISPATCH_FILL_RV64_HOST(P)
 
 // A fused pair runs the handler of its first bytecode (which is correct, as the
 // second one has its own decoder entry), unless both halves have fast paths in
@@ -310,7 +313,7 @@ static const AsmFusedHandler rv32asmc_fused_handlers[] = {
 	{ 0, nullptr } };
 #undef FUSED_PAIR
 #endif
-#ifdef RVASM_RV64
+#ifdef RISCV_64I
 #define FUSED_PAIR(name, a, b, A, B, G) RV64ASM_IF_ ## G( \
 	{ RV32I_BC_F_ ## name, rv64asm_f_ ## name },)
 static const AsmFusedHandler rv64asm_fused_handlers[] = {
@@ -356,7 +359,7 @@ extern "C" uint32_t P##call(AsmDispatchContext* ctx, DecoderData<W>* entry, uint
 ASMDISPATCH_DEFINE(4, false, rv32asm_, ASMDISPATCH_FILL_RV32_C(rv32asm_))
 ASMDISPATCH_DEFINE(4, true, rv32asmc_, ASMDISPATCH_FILL_RV32_C(rv32asmc_))
 #endif
-#ifdef RVASM_RV64
+#ifdef RISCV_64I
 ASMDISPATCH_DEFINE(8, false, rv64asm_, ASMDISPATCH_FILL_RV64(rv64asm_))
 ASMDISPATCH_DEFINE(8, true, rv64asmc_, ASMDISPATCH_FILL_RV64(rv64asmc_))
 #endif
@@ -396,16 +399,10 @@ static bool asm_dispatch_usable(const Memory<W>& mem)
 #endif
 }
 
-#ifdef RVASM_RV64
-static constexpr bool asm_dispatch_rv64 = true;
-#else
-static constexpr bool asm_dispatch_rv64 = false;
-#endif
-
 template <int W>
 bool CPU<W>::simulate(address_t pc, uint64_t inscounter, uint64_t maxcounter)
 {
-	if constexpr (W == 4 || (W == 8 && asm_dispatch_rv64)) {
+	if constexpr (W == 4 || W == 8) {
 		if (LIKELY(asm_dispatch_usable(machine().memory)))
 			return asm_simulate<W, true, AsmDispatch<W, true>>(*this, pc, inscounter, maxcounter);
 	}
@@ -415,7 +412,7 @@ bool CPU<W>::simulate(address_t pc, uint64_t inscounter, uint64_t maxcounter)
 template <int W>
 void CPU<W>::simulate_inaccurate(address_t pc)
 {
-	if constexpr (W == 4 || (W == 8 && asm_dispatch_rv64)) {
+	if constexpr (W == 4 || W == 8) {
 		machine().set_instruction_counter(0);
 		machine().set_max_instructions(UINT64_MAX);
 		if (UNLIKELY(!asm_dispatch_usable(machine().memory))) {
@@ -424,11 +421,6 @@ void CPU<W>::simulate_inaccurate(address_t pc)
 			return;
 		}
 		asm_simulate<W, false, AsmDispatch<W, false>>(*this, pc, 0, UINT64_MAX);
-	} else if constexpr (W == 8) {
-		// RV64 on a host without an RV64 assembly dispatch (32-bit ARM)
-		machine().set_instruction_counter(0);
-		machine().set_max_instructions(UINT64_MAX);
-		this->simulate_cpp(pc, 0, UINT64_MAX);
 	} else {
 		// For 128-bit, we don't have an inaccurate dispatch
 		throw MachineException(FEATURE_DISABLED, "Inaccurate dispatch is not implemented for this CPU width");

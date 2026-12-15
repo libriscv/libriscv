@@ -132,7 +132,14 @@ static uint32_t asm_call(AsmDispatchContext* ctx, DecoderData<W>* entry, uint32_
 	auto& regs = cpu.registers();
 	auto& exec = cpu.current_execute_segment();
 	auto* decoder = static_cast<DecoderData<W>*>(ctx->decoder);
-	const address_t pc = address_t(entry - decoder) << DecoderData<W>::SHIFT;
+	// The decoder is offset by the execute segment begin. On a 32-bit host
+	// with an RV64 guest that offset wraps around, and (entry - decoder) loses
+	// the upper bits of the PC: count from the begin instead.
+	const address_t begin = exec.exec_begin();
+	const uintptr_t offset = uintptr_t(entry) - uintptr_t(decoder)
+		- uintptr_t(begin >> DecoderData<W>::SHIFT) * sizeof(DecoderData<W>);
+	const address_t pc = begin
+		+ (address_t(offset / sizeof(DecoderData<W>)) << DecoderData<W>::SHIFT);
 	// Make the current PC and the instruction counters visible
 	regs.pc = pc;
 	if constexpr (Counting) {

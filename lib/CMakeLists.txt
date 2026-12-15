@@ -143,7 +143,7 @@ endif()
 if (RISCV_EXPERIMENTAL AND RISCV_ASM_DISPATCH)
 	# ASM_DISPATCH uses assembly to dispatch instructions.
 	# It is available on AMD64 (x86_64) Linux and 64-bit MinGW (Win64 ABI),
-	# on AArch64 Linux, and on 32-bit ARM Linux/Android (RV32 only).
+	# on AArch64 Linux, and on 32-bit ARM Linux/Android.
 	# The decoder cache layout differs with the C-extension (one entry per
 	# 2 bytes, and icount), and there are handlers for compressed bytecodes
 	if (RISCV_EXT_C)
@@ -177,7 +177,7 @@ if (RISCV_EXPERIMENTAL AND RISCV_ASM_DISPATCH)
 		set(RVASM_SRC ${CMAKE_CURRENT_SOURCE_DIR}/libriscv/arm64/dispatch_rv.S)
 	elseif (CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm|armv7.*|armv8l|ARM)$"
 	 AND CMAKE_SIZEOF_VOID_P EQUAL 4 AND NOT RVASM_WINDOWS AND NOT APPLE)
-		# ARMv7-A (ARM state) with VFP. Only RV32: RV64 keeps the C++ dispatch.
+		# ARMv7-A (ARM state) with VFP
 		set(RVASM_ARCH arm32)
 		set(RVASM_SRC ${CMAKE_CURRENT_SOURCE_DIR}/libriscv/arm32/dispatch_rv.S)
 		if (RISCV_ENCOMPASSING_ARENA AND RISCV_ENCOMPASSING_ARENA_BITS GREATER 31)
@@ -216,7 +216,7 @@ if (RISCV_EXPERIMENTAL AND RISCV_ASM_DISPATCH)
 	if (RISCV_32I)
 		list(APPEND RVASM_XLENS 32)
 	endif()
-	if (RISCV_64I AND NOT RVASM_ARCH STREQUAL "arm32")
+	if (RISCV_64I)
 		list(APPEND RVASM_XLENS 64)
 	endif()
 	# One assembly source, assembled once per register width and mode:
