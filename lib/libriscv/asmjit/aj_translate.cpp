@@ -344,7 +344,7 @@ namespace riscv
 		// --- 3. Emit --------------------------------------------------------------
 		const AjInfo<W> info = aj_machine_info<W>(cpu, options);
 
-		auto ajcode = std::make_shared<AjCode>();
+		auto ajcode = std::make_shared<AjCode>(options.asmjit_code_alloc, options.asmjit_code_free);
 		auto& mappings = exec.create_asmjit_mappings(regions.size());
 		std::vector<std::pair<address_t, size_t>> call_targets;
 		for (size_t i = 0; i < regions.size(); i++)

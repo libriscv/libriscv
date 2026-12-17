@@ -342,6 +342,7 @@ endif()
 if (RISCV_ASMJIT)
 	list(APPEND SOURCES
 		libriscv/asmjit/aj_api.cpp
+		libriscv/asmjit/aj_runtime.cpp
 		libriscv/asmjit/aj_translate.cpp
 		libriscv/asmjit/aj_emit.cpp
 	)

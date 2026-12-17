@@ -2434,7 +2434,7 @@ aj_block_func<W> aj_emit_region(AjCode& ajcode, const MachineOptions<W>& options
 		return nullptr;
 
 	CodeHolder code;
-	if (code.init(ajcode.rt.environment(), ajcode.rt.cpu_features()) != kErrorOk)
+	if (code.init(ajcode.environment(), ajcode.cpu_features()) != kErrorOk)
 		return nullptr;
 
 	StringLogger logger;
@@ -2442,7 +2442,7 @@ aj_block_func<W> aj_emit_region(AjCode& ajcode, const MachineOptions<W>& options
 		code.set_logger(&logger);
 
 	BackendCompiler bc(&code);
-	UniCompiler cc(&bc, ajcode.rt.cpu_features(), ajcode.rt.cpu_hints());
+	UniCompiler cc(&bc, ajcode.cpu_features(), ajcode.cpu_hints());
 
 	FuncNode* fn = cc.add_func(FuncSignature::build<void, void*, void*>());
 	if (fn == nullptr)
@@ -2469,9 +2469,10 @@ aj_block_func<W> aj_emit_region(AjCode& ajcode, const MachineOptions<W>& options
 	if (cc.finalize() != kErrorOk)
 		return nullptr;
 
-	aj_block_func<W> out = nullptr;
-	if (ajcode.rt.add(&out, &code) != kErrorOk)
+	void* added = nullptr;
+	if (ajcode.add(&added, code) != kErrorOk)
 		return nullptr;
+	const auto out = reinterpret_cast<aj_block_func<W>>(added);
 
 	if (options.asmjit_verbose) {
 		printf("libriscv: asmjit region 0x%lX-0x%lX, %zu entry point(s) from 0x%lX (%zu instructions) ->\n%s",

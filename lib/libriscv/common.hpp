@@ -53,6 +53,18 @@ namespace riscv
 		Wasm, // A WebAssembly module, linked at run time (Emscripten)
 	};
 
+#ifdef RISCV_ASMJIT
+	/// @brief Executable memory for asmjit, handed out by MachineOptions::asmjit_code_alloc.
+	/// @details Code is written at rw and executes from rx (which may be the same address)
+	struct AsmjitCodeMemory
+	{
+		void*  rx = nullptr;
+		void*  rw = nullptr;
+		size_t size = 0;
+		void*  opaque = nullptr; // allocator bookkeeping
+	};
+#endif
+
 	struct MachineTranslationCrossOptions
 	{
 		/// @brief Provide a custom binary-translation compiler in order
@@ -364,6 +376,12 @@ namespace riscv
 		/// @details Short-lived programs should leave this disabled, as the
 		/// translation often takes longer than simply interpreting the program.
 		std::function<void(std::function<void()>& translation_step)> asmjit_background_callback = nullptr;
+		/// @brief Allocate executable memory callback for emitted code
+		/// @details Called with a size (a multiple of 64 KiB)
+		/// @return True if the JIT allocation succeeded, false => interpreter fallback exec
+		bool (*asmjit_code_alloc)(size_t size, AsmjitCodeMemory& memory) = nullptr;
+		/// @brief Release memory callback from asmjit_code_alloc
+		void (*asmjit_code_free)(const AsmjitCodeMemory& memory) = nullptr;
 #endif
 	};
 
