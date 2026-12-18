@@ -23,6 +23,7 @@
 #cmakedefine RISCV_TAILCALL_DISPATCH
 #cmakedefine RISCV_LIBTCC
 #cmakedefine RISCV_ASMJIT
+#cmakedefine RISCV_DYNCALL_PC
 
 /*
  * Version information.

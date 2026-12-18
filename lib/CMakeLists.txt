@@ -30,6 +30,9 @@ option(RISCV_BINARY_TRANSLATION  "Enable exp. binary translation" ON)
 # It is completely independent of RISCV_BINARY_TRANSLATION and can be
 # enabled alongside it for runtime A/B comparison.
 option(RISCV_ASMJIT "Enable exp. native code generation with asmjit" OFF)
+# DYNCALL_PC enables publishing the exact PC of a dyncall instruction before
+# calling the handler. Some overhead, but improves debugging and error reporting.
+option(RISCV_DYNCALL_PC "Publish the exact PC of dyncalls to their handlers" OFF)
 # FLAT_RW_ARENA simplifies the program arena, making the heap area always read-write.
 # Memory before the heap and outside of the arena behaves like before.
 option(RISCV_FLAT_RW_ARENA       "Enable performant flat read-write arena" ON)

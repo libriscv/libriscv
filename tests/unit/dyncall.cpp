@@ -28,6 +28,17 @@ TEST_CASE("Counted dyncall FP flag encoding", "[Dyncall]") {
 }
 
 namespace {
+// A dyncall's handler sees its exact PC with RISCV_DYNCALL_PC, and always
+// in asmjit code, where the call goes through an out-of-line helper anyway.
+bool dyncall_pc_is_exact([[maybe_unused]] const Machine<RISCV64>& machine) {
+#ifdef RISCV_DYNCALL_PC
+	return true;
+#elif defined(RISCV_ASMJIT)
+	return machine.cpu.current_execute_segment().is_asmjit_translated();
+#else
+	return false;
+#endif
+}
 struct CallState { unsigned calls = 0, scenario = 0; };
 const Instruction<RISCV64> call_handler {
 	[](CPU<RISCV64>& cpu, rv32i_instruction i) {
@@ -137,6 +148,10 @@ TEST_CASE("Counted integer calls preserve live FP values", "[Dyncall]") {
 					}
 				}
 				if (!translated) {
+#ifdef RISCV_DYNCALL_PC
+					if (exception != -1)
+						REQUIRE(machine.cpu.pc() == machine.address_of("_start") + 44);
+#endif
 					expected_pc = machine.cpu.pc();
 					expected_counter = machine.instruction_counter();
 					expected_calls = state.calls;
@@ -145,9 +160,7 @@ TEST_CASE("Counted integer calls preserve live FP values", "[Dyncall]") {
 					if (exception == -1) {
 						REQUIRE(machine.cpu.pc() == expected_pc);
 						REQUIRE(machine.instruction_counter() == expected_counter);
-					} else {
-						// Interpreter handlers report the block PC; native calls
-						// publish the precise faulting instruction instead.
+					} else if (dyncall_pc_is_exact(machine)) {
 						REQUIRE(machine.cpu.pc() == machine.address_of("_start") + 44);
 					}
 					REQUIRE(state.calls == expected_calls);
@@ -354,6 +367,93 @@ TEST_CASE("Dyncall outputs the handler leaves alone keep their guest values", "[
 				CAPTURE(r);
 				if (!translated) expected[r] = machine.cpu.reg(r);
 				else REQUIRE(machine.cpu.reg(r) == expected[r]);
+			}
+		}
+	}
+}
+
+namespace {
+const Instruction<RISCV64> pc_handler {
+	[](CPU<RISCV64>& cpu, rv32i_instruction) {
+		auto& state = *cpu.machine().get_userdata<PassState>();
+		// The handler itself sees where it was called from
+		if (state.calls++ == state.throw_at)
+			cpu.trigger_exception(ILLEGAL_OPERATION, cpu.pc());
+	},
+	[](char* buffer, size_t len, const CPU<RISCV64>&, rv32i_instruction) {
+		return snprintf(buffer, len, "PC dyncall");
+	}
+};
+}
+
+TEST_CASE("A raising dyncall names its own instruction", "[Dyncall]") {
+	const auto previous = CPU<RISCV64>::on_unimplemented_instruction;
+	struct Restore {
+		decltype(previous) callback;
+		~Restore() { CPU<RISCV64>::on_unimplemented_instruction = callback; }
+	} restore{previous};
+	CPU<RISCV64>::on_unimplemented_instruction = [](rv32i_instruction i) -> const Instruction<RISCV64>& {
+		if (Dyncall::valid(i.whole) && i.Itype.imm == 800) return pc_handler;
+		return CPU<RISCV64>::get_unimplemented_instruction();
+	};
+	// Two call sites in one block, neither at its start. The second call of
+	// the second site raises, after the loop branch has published a PC.
+	const uint32_t word = Dyncall::encode(800, 1, 1, false);
+	std::string body = "li t0, 3\n1:\naddi a0, a0, 1\n";
+	body += ".word " + std::to_string(word) + "\n";
+	body += "addi a0, a0, 1\n";
+	body += ".word " + std::to_string(word) + "\n";
+	body += "addi t0, t0, -1\nbnez t0, 1b\n.word 0x7ff00073\n";
+	std::string source = "__attribute__((naked)) void _start(void) { __asm__ volatile(\"";
+	for (char c : body) source += c == '\n' ? "\\n" : std::string(1, c);
+	source += "\"); }";
+	const char* cc = getenv("RVVCC");
+	setenv("RCC", cc ? cc : "riscv64-linux-gnu-gcc-14", 1);
+
+	std::vector<std::string> marches { "rv64g" };
+	if constexpr (compressed_enabled)
+		marches.push_back("rv64gc");
+	for (const auto& march : marches) {
+		const auto binary = build_and_load(source,
+			"-nostdlib -static -march=" + march + " -mabi=lp64d -Wl,-e,_start", false);
+		for (bool translated : {false, true})
+		for (bool inaccurate : {false, true}) {
+#if !defined(RISCV_ASMJIT) && !defined(RISCV_BINARY_TRANSLATION)
+			if (translated) continue;
+#endif
+			MachineOptions<RISCV64> options;
+			options.memory_max = 8u << 20;
+			options.use_shared_execute_segments = false;
+#ifdef RISCV_BINARY_TRANSLATION
+			options.translate_enabled = translated;
+			options.translation_cache = false;
+			options.translate_enable_embedded = false;
+#endif
+#ifdef RISCV_ASMJIT
+			options.asmjit_enabled = translated;
+#endif
+			Machine<RISCV64> machine(binary, options);
+			PassState state;
+			state.throw_at = 3;
+			machine.set_userdata(&state);
+			const auto start = machine.address_of("_start");
+			// li, addi, dyncall, addi: the second site
+			const uint64_t site = start + (march == "rv64gc" ? 2 + 2 + 4 + 2 : 16);
+			int exception = -1;
+			uint64_t data = 0;
+			try {
+				if (inaccurate) machine.cpu.simulate_inaccurate(machine.cpu.pc());
+				else machine.simulate(10000);
+			} catch (const MachineException& e) {
+				exception = e.type();
+				data = e.data();
+			}
+			CAPTURE(march, translated, inaccurate, state.calls);
+			REQUIRE(exception == ILLEGAL_OPERATION);
+			REQUIRE(state.calls == 4);
+			if (dyncall_pc_is_exact(machine)) {
+				REQUIRE(data == site);
+				REQUIRE(machine.cpu.pc() == site);
 			}
 		}
 	}
