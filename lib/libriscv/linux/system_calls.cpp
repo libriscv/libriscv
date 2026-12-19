@@ -14,6 +14,7 @@ static constexpr bool verbose_syscalls = true;
 static constexpr bool verbose_syscalls = false;
 #endif
 
+#include <cerrno>
 #include <chrono>
 #include <fcntl.h>
 #include <signal.h>
@@ -1487,10 +1488,10 @@ static void syscall_getrandom(Machine<W>& machine)
 
 	char buffer[256];
 	if (g_len > sizeof(buffer)) {
-		machine.set_result(-1);
+		machine.set_result(-EINVAL);
 		return;
 	}
-	const size_t need = std::min((size_t)g_len, sizeof(buffer));
+	const size_t need = static_cast<size_t>(g_len);
 #if defined(__OpenBSD__)
 	const ssize_t result = need; // always success
 	arc4random_buf(buffer, need);
