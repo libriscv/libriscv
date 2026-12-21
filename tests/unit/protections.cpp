@@ -2,8 +2,11 @@
 #include <catch2/matchers/catch_matchers_string.hpp>
 
 #include <libriscv/machine.hpp>
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
+#include <cstring>
+#include <memory>
 extern std::vector<uint8_t> build_and_load(const std::string& code,
 	const std::string& args = "-O2 -static", bool cpp = false);
 using namespace riscv;
@@ -420,4 +423,228 @@ TEST_CASE("Page attributes on a range that wraps around", "[Memory]")
 	REQUIRE(machine.memory.pages_active() == before + 2);
 	REQUIRE(machine.memory.get_page(0u - Page::size()).attr.write == false);
 	REQUIRE(machine.memory.get_page(0).attr.write == false);
+}
+
+static const char* answer_program = R"M(
+__attribute__((used, retain))
+int answer() { return 42; }
+int main() { return 0; }
+)M";
+
+static bool host_page_intact()
+{
+	// The default exit stub executes STOP followed by JMP -4.
+	static constexpr uint8_t exit_code[] = {
+		0x73, 0x00, 0xf0, 0x7f, 0x6f, 0xf0, 0xdf, 0xff };
+	return std::memcmp(Page::host_page().data(), exit_code, sizeof(exit_code)) == 0;
+}
+
+static std::unique_ptr<Machine<RISCV64>> answer_machine(
+	const std::vector<uint8_t>& binary, uint64_t memory_max)
+{
+	auto machine = std::make_unique<Machine<RISCV64>>(binary, MachineOptions<RISCV64>{
+		.memory_max = memory_max });
+	REQUIRE(machine->memory.get_page(machine->memory.exit_address()).data()
+		== Page::host_page().data());
+	return machine;
+}
+
+static int answer_of(Machine<RISCV64>& machine)
+{
+	return machine.vmcall<1'000'000ul>("answer");
+}
+
+// Arena sizes that place the exit page inside and outside the arena, respectively.
+static constexpr uint64_t EXIT_PAGE_MEMORY_SIZES[] = { 64ul << 20, 16ul << 20 };
+
+TEST_CASE("Discarding the host exit page preserves shared backing", "[Memory]")
+{
+	const auto binary = build_and_load(answer_program);
+
+	for (const uint64_t memory_max : EXIT_PAGE_MEMORY_SIZES)
+	{
+		DYNAMIC_SECTION("memory_max " << (memory_max >> 20) << "MB")
+		{
+			auto a = answer_machine(binary, memory_max);
+			const auto exit_addr = a->memory.exit_address();
+
+			a->memory.memdiscard(exit_addr, Page::size(), true);
+			REQUIRE(host_page_intact());
+
+			const auto& page = a->memory.get_page(exit_addr);
+			REQUIRE(page.data() != Page::host_page().data());
+			REQUIRE(page.data()[0] == 0x0);
+			if constexpr (flat_readwrite_arena) {
+				if (exit_addr < a->memory.memory_arena_size()) {
+					REQUIRE(page.data() ==
+						(uint8_t *)a->memory.memory_arena_ptr() + exit_addr);
+				}
+			}
+
+			auto b = answer_machine(binary, memory_max);
+			REQUIRE(answer_of(*b) == 42);
+		}
+	}
+}
+
+TEST_CASE("Writing to the host exit page preserves shared backing", "[Memory]")
+{
+	const auto binary = build_and_load(answer_program);
+
+	for (const uint64_t memory_max : EXIT_PAGE_MEMORY_SIZES)
+	{
+		DYNAMIC_SECTION("memory_max " << (memory_max >> 20) << "MB")
+		{
+			auto before = answer_machine(binary, memory_max);
+			auto a = answer_machine(binary, memory_max);
+			const auto exit_addr = a->memory.exit_address();
+
+			a->memory.set_page_attr(exit_addr, Page::size(),
+				{ .read = true, .write = true, .exec = true });
+			// LI a0, 1337 followed by STOP.
+			static constexpr uint32_t injected[] = { 0x53900513, 0x7ff00073 };
+			a->copy_to_guest(exit_addr, injected, sizeof(injected));
+			a->memory.write<uint32_t>(exit_addr + 8, 0x7ff00073);
+			REQUIRE(host_page_intact());
+
+			REQUIRE(a->memory.read<uint32_t>(exit_addr) == injected[0]);
+			REQUIRE(a->memory.read<uint32_t>(exit_addr + 8) == 0x7ff00073);
+
+			auto after = answer_machine(binary, memory_max);
+			REQUIRE(answer_of(*before) == 42);
+			REQUIRE(answer_of(*after) == 42);
+		}
+	}
+}
+
+TEST_CASE("Stores to the read-only host exit page fault", "[Memory]")
+{
+	const auto binary = build_and_load(answer_program);
+
+	for (const uint64_t memory_max : EXIT_PAGE_MEMORY_SIZES)
+	{
+		DYNAMIC_SECTION("memory_max " << (memory_max >> 20) << "MB")
+		{
+			auto a = answer_machine(binary, memory_max);
+			const auto exit_addr = a->memory.exit_address();
+			// Flat arena stores bypass page-table permissions.
+			if (flat_readwrite_arena && exit_addr < a->memory.memory_arena_size())
+				continue;
+
+			REQUIRE_THROWS_WITH([&] {
+				a->memory.write<uint32_t>(exit_addr, 0);
+			}(), Catch::Matchers::ContainsSubstring("Protection fault"));
+			REQUIRE(host_page_intact());
+			REQUIRE(answer_of(*a) == 42);
+		}
+	}
+}
+
+TEST_CASE("Revoking write access clears copy-on-write", "[Memory]")
+{
+	static constexpr uint64_t OUTSIDE = 0x40000000;
+	Machine<RISCV64> machine { empty, { .memory_max = 8ul << 20 } };
+	REQUIRE(OUTSIDE >= machine.memory.memory_arena_size());
+
+	// Request RWX to create explicit page entries backed by the shared zero page.
+	machine.memory.set_page_attr(OUTSIDE, 2 * Page::size(),
+		{ .read = true, .write = true, .exec = true });
+	REQUIRE(machine.memory.get_page(OUTSIDE).attr.is_cow);
+	machine.memory.set_page_attr(OUTSIDE, Page::size(), { .read = true, .write = false });
+
+	REQUIRE_THROWS_WITH([&] {
+		machine.memory.write<uint8_t>(OUTSIDE, 1);
+	}(), Catch::Matchers::ContainsSubstring("Protection fault"));
+	REQUIRE(machine.memory.read<uint8_t>(OUTSIDE) == 0);
+	REQUIRE(Page::cow_page().data()[0] == 0);
+
+	machine.memory.write<uint8_t>(OUTSIDE + Page::size(), 1);
+	REQUIRE(machine.memory.read<uint8_t>(OUTSIDE + Page::size()) == 1);
+
+	machine.memory.set_page_attr(OUTSIDE, Page::size(), { .read = true, .write = true });
+	REQUIRE(machine.memory.get_page(OUTSIDE).attr.is_cow);
+	machine.memory.write<uint8_t>(OUTSIDE, 2);
+	REQUIRE(machine.memory.read<uint8_t>(OUTSIDE) == 2);
+	REQUIRE(Page::cow_page().data()[0] == 0);
+}
+
+TEST_CASE("A fork cannot modify its master's read-only pages", "[Memory]")
+{
+	static constexpr unsigned SYSCALL_MMAP = 222;
+	static constexpr unsigned SYSCALL_MPROTECT = 226;
+	static constexpr unsigned SYSCALL_MADVISE = 233;
+	const auto binary = build_and_load(R"M(
+	__attribute__((used, retain))
+	const int array[2048] = { [0] = 1, [512] = 2, [1024] = 3, [1536] = 4 };
+	int main() { return 0; }
+	)M");
+
+	Machine<RISCV64> master { binary, {
+		.memory_max = 16ul << 20, .use_memory_arena = false } };
+	master.setup_linux_syscalls(false, false);
+	const auto array = master.address_of("array");
+	REQUIRE(array != 0x0);
+	// Align up to select a full page within the 8 KiB array.
+	const uint64_t rodata = (array + Page::size() - 1) & ~uint64_t(Page::size() - 1);
+	REQUIRE(master.memory.get_page(rodata).attr.write == false);
+
+	std::vector<uint8_t> original(Page::size());
+	master.copy_from_guest(original.data(), rodata, original.size());
+	auto master_intact = [&] {
+		std::vector<uint8_t> now(Page::size());
+		master.copy_from_guest(now.data(), rodata, now.size());
+		return now == original;
+	};
+	REQUIRE(size_t(std::count(original.begin(), original.end(), 0)) < Page::size());
+
+	auto syscall = [] (Machine<RISCV64>& m, unsigned n,
+		uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3 = 0, int64_t a4 = 0)
+	{
+		m.cpu.reg(REG_ARG0) = a0;
+		m.cpu.reg(REG_ARG1) = a1;
+		m.cpu.reg(REG_ARG2) = a2;
+		m.cpu.reg(REG_ARG3) = a3;
+		m.cpu.reg(REG_ARG4) = a4;
+		m.cpu.reg(REG_ARG5) = 0;
+		m.system_call(n);
+		return m.return_value<int64_t>();
+	};
+
+	SECTION("Store to read-only backing")
+	{
+		Machine<RISCV64> fork { master, { .use_memory_arena = false } };
+		REQUIRE_THROWS_WITH([&] {
+			fork.memory.write<uint32_t>(rodata, 0xDEADBEEF);
+		}(), Catch::Matchers::ContainsSubstring("Protection fault"));
+		REQUIRE(master_intact());
+	}
+	SECTION("Store after mprotect(PROT_READ | PROT_WRITE)")
+	{
+		Machine<RISCV64> fork { master, { .use_memory_arena = false } };
+		REQUIRE(syscall(fork, SYSCALL_MPROTECT, rodata, Page::size(), 0x3) == 0);
+		fork.memory.write<uint32_t>(rodata, 0xDEADBEEF);
+		REQUIRE(fork.memory.read<uint32_t>(rodata) == 0xDEADBEEF);
+		REQUIRE(master_intact());
+
+		Machine<RISCV64> fork2 { master, { .use_memory_arena = false } };
+		REQUIRE(fork2.memory.read<uint32_t>(rodata) == master.memory.read<uint32_t>(rodata));
+	}
+	SECTION("madvise(MADV_DONTNEED)")
+	{
+		Machine<RISCV64> fork { master, { .use_memory_arena = false } };
+		REQUIRE(syscall(fork, SYSCALL_MADVISE, rodata, Page::size(), 4) == 0);
+		REQUIRE(fork.memory.read<uint32_t>(rodata) == 0);
+		REQUIRE(fork.memory.get_page(rodata).attr.write == false);
+		REQUIRE(master_intact());
+	}
+	SECTION("Replace mapping with mmap(MAP_FIXED | MAP_ANONYMOUS)")
+	{
+		Machine<RISCV64> fork { master, { .use_memory_arena = false } };
+		const int64_t res = syscall(fork, SYSCALL_MMAP, rodata, Page::size(),
+			0x3, 0x10 | 0x20 | 0x02, -1); // RW, MAP_FIXED | MAP_ANONYMOUS | MAP_PRIVATE
+		REQUIRE(uint64_t(res) == rodata);
+		REQUIRE(fork.memory.read<uint32_t>(rodata) == 0);
+		fork.memory.write<uint32_t>(rodata, 0xDEADBEEF);
+		REQUIRE(master_intact());
+	}
 }

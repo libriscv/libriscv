@@ -30,6 +30,9 @@ option(RISCV_BINARY_TRANSLATION  "Enable exp. binary translation" ON)
 # It is completely independent of RISCV_BINARY_TRANSLATION and can be
 # enabled alongside it for runtime A/B comparison.
 option(RISCV_ASMJIT "Enable exp. native code generation with asmjit" OFF)
+# DYNCALL_PC enables publishing the exact PC of a dyncall instruction before
+# calling the handler. Some overhead, but improves debugging and error reporting.
+option(RISCV_DYNCALL_PC "Publish the exact PC of dyncalls to their handlers" OFF)
 # FLAT_RW_ARENA simplifies the program arena, making the heap area always read-write.
 # Memory before the heap and outside of the arena behaves like before.
 option(RISCV_FLAT_RW_ARENA       "Enable performant flat read-write arena" ON)
@@ -143,7 +146,7 @@ endif()
 if (RISCV_EXPERIMENTAL AND RISCV_ASM_DISPATCH)
 	# ASM_DISPATCH uses assembly to dispatch instructions.
 	# It is available on AMD64 (x86_64) Linux and 64-bit MinGW (Win64 ABI),
-	# and on AArch64 Linux.
+	# on AArch64 Linux, and on 32-bit ARM Linux/Android.
 	# The decoder cache layout differs with the C-extension (one entry per
 	# 2 bytes, and icount), and there are handlers for compressed bytecodes
 	if (RISCV_EXT_C)
@@ -175,6 +178,14 @@ if (RISCV_EXPERIMENTAL AND RISCV_ASM_DISPATCH)
 		# Assembled by the C++ compiler, through the C preprocessor
 		set(RVASM_ARCH arm64)
 		set(RVASM_SRC ${CMAKE_CURRENT_SOURCE_DIR}/libriscv/arm64/dispatch_rv.S)
+	elseif (CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm|armv7.*|armv8l|ARM)$"
+	 AND CMAKE_SIZEOF_VOID_P EQUAL 4 AND NOT RVASM_WINDOWS AND NOT APPLE)
+		# ARMv7-A (ARM state) with VFP
+		set(RVASM_ARCH arm32)
+		set(RVASM_SRC ${CMAKE_CURRENT_SOURCE_DIR}/libriscv/arm32/dispatch_rv.S)
+		if (RISCV_ENCOMPASSING_ARENA AND RISCV_ENCOMPASSING_ARENA_BITS GREATER 31)
+			message(FATAL_ERROR "libriscv: 32-bit ARM assembly dispatch needs RISCV_ENCOMPASSING_ARENA_BITS <= 31")
+		endif()
 	else()
 		message(FATAL_ERROR "libriscv: Assembly dispatch not supported on this platform")
 	endif()
@@ -319,6 +330,7 @@ if (RISCV_BINARY_TRANSLATION)
 	list(APPEND SOURCES
 		libriscv/tr_api.cpp
 		libriscv/tr_emit.cpp
+		libriscv/wasm/wasm_emit.cpp
 		libriscv/tr_translate.cpp
 	)
 	if (MSVC)
@@ -333,6 +345,7 @@ endif()
 if (RISCV_ASMJIT)
 	list(APPEND SOURCES
 		libriscv/asmjit/aj_api.cpp
+		libriscv/asmjit/aj_runtime.cpp
 		libriscv/asmjit/aj_translate.cpp
 		libriscv/asmjit/aj_emit.cpp
 	)
@@ -383,6 +396,10 @@ if (RISCV_WASM_DISPATCH AND NOT (RISCV_EXPERIMENTAL AND RISCV_ASM_DISPATCH))
 	)
 	# rv64wasm_layout.h for wasm_dispatch.cpp
 	target_include_directories(riscv PRIVATE ${RVWASM_HDR_DIR})
+endif()
+if (RISCV_BINARY_TRANSLATION AND EMSCRIPTEN)
+	# The Wasm linker allocates function table slots at runtime.
+	target_link_options(riscv PUBLIC -sALLOW_TABLE_GROWTH=1)
 endif()
 if (RISCV_VERBOSE_SYSCALLS)
 	message(STATUS "libriscv: Verbose system calls enabled")

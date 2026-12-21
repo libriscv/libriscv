@@ -262,6 +262,9 @@ INSTRUCTION(RV32I_BC_SYSCALL, rv32i_syscall)
 
 INSTRUCTION(RV32I_BC_DYNCALL, rv32i_dyncall)
 {
+#ifdef RISCV_DYNCALL_PC
+	REGISTERS().pc = RECONSTRUCT_PC();
+#endif
 	CPU().execute(DECODER().m_handler, DECODER().instr);
 	NEXT_INSTR();
 }

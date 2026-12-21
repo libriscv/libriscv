@@ -175,6 +175,9 @@ namespace riscv
 
 	INSTRUCTION(RV32I_BC_DYNCALL, rv32i_dyncall)
 	{
+#ifdef RISCV_DYNCALL_PC
+		cpu.registers().pc = RECONSTRUCT_PC();
+#endif
 		counter.apply(MACHINE());
 		cpu.execute(d->m_handler, d->instr);
 		counter.retrieve_counters(MACHINE());
