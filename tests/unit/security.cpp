@@ -444,6 +444,24 @@ TEST_CASE("sendmmsg accepts 129 messages", "[LinuxSyscall]")
 		REQUIRE(::recv(receiver_host_fd, &received, 1, 0) == 1);
 		REQUIRE(received == payload[i]);
 	}
+
+	// A zero-length datagram still counts, even if the next entry is rejected.
+	messages[0].hdr.msg_iovlen = 0;
+	messages[0].msg_len = 42;
+	messages[1].hdr.msg_iovlen = 129; // Above the per-message iovec limit.
+	messages[1].msg_len = 42;
+	machine.memory.memcpy(msgvec, messages.data(), 2 * sizeof(messages[0]));
+	cpu.reg(REG_ARG0) = sender;
+	cpu.reg(REG_ARG1) = msgvec;
+	cpu.reg(REG_ARG2) = 2;
+	cpu.reg(REG_ARG3) = 0;
+	machine.system_call(269);
+	REQUIRE(machine.return_value<int>() == 1);
+	REQUIRE(machine.memory.read<unsigned int>(msgvec + msg_len_offset) == 0);
+	REQUIRE(machine.memory.read<unsigned int>(
+		msgvec + sizeof(GuestMmsghdr) + msg_len_offset) == 42);
+	char received;
+	REQUIRE(::recv(receiver_host_fd, &received, 1, 0) == 0);
 }
 #endif
 

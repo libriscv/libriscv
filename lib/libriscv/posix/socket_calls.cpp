@@ -1,6 +1,7 @@
 #include <libriscv/machine.hpp>
 
 #include <algorithm>
+#include <cstddef>
 
 //#define SOCKETCALL_VERBOSE 1
 #ifdef SOCKETCALL_VERBOSE
@@ -483,20 +484,19 @@ static void syscall_sendmmsg(Machine<W>& machine)
 		real_fd = machine.fds().translate(vfd);
 
 #ifdef __linux__
-		// Linux caps sendmmsg()'s vlen at UIO_MAXIOV (1024).
-		constexpr unsigned max_mmsg_count = 1024;
-		std::array<struct mmsghdr, max_mmsg_count> msgvec;
-		const unsigned count = std::min(veclen, max_mmsg_count);
-		machine.copy_from_guest(&msgvec[0], g_msgvec, count * sizeof(msgvec[0]));
-
+		// Linux caps vlen at UIO_MAXIOV. Keep only one header on the host stack.
+		const unsigned count = std::min(veclen, 1024u);
 		ssize_t finalcnt = 0;
 		for (size_t i = 0; i < count; i++)
 		{
-			auto& entry = msgvec[i].msg_hdr;
+			struct mmsghdr msg;
+			const auto addr = g_msgvec + i * sizeof(msg);
+			machine.copy_from_guest(&msg, addr, sizeof(msg));
+			const auto& entry = msg.msg_hdr;
 			std::array<guest_iovec<W>, 128> g_iov;
 
 			if (entry.msg_iovlen > g_iov.size()) {
-				machine.set_result(-ENOMEM);
+				machine.set_result(finalcnt ? finalcnt : -ENOMEM);
 				return;
 			}
 			machine.copy_from_guest(&g_iov[0], (address_type<W>)uintptr_t(entry.msg_iov), entry.msg_iovlen * sizeof(guest_iovec<W>));
@@ -528,16 +528,14 @@ static void syscall_sendmmsg(Machine<W>& machine)
 
 			const ssize_t res = sendmsg(real_fd, &hdr, flags);
 			if (res < 0) {
-				finalcnt = res;
-				msgvec[i].msg_len = 0;
+				if (finalcnt == 0)
+					finalcnt = res;
 				break;
-			} else if (res > 0) {
-				finalcnt += 1;
-				msgvec[i].msg_len = res;
 			}
-		}
-		if (finalcnt > 0) {
-			machine.copy_to_guest(g_msgvec, &msgvec[0], finalcnt * sizeof(msgvec[0]));
+			msg.msg_len = static_cast<unsigned int>(res);
+			machine.copy_to_guest(addr + offsetof(struct mmsghdr, msg_len),
+				&msg.msg_len, sizeof(msg.msg_len));
+			++finalcnt;
 		}
 #else
 		// XXX: Write me
