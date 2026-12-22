@@ -3,6 +3,7 @@
 //
 //   node difftest.js [--no-counting] program.elf [args...]
 #include <libriscv/machine.hpp>
+#include <algorithm>
 #include <chrono>
 #include <cinttypes>
 #include <cstdio>
@@ -18,8 +19,8 @@ struct Record {
 	uint64_t sysno;
 	uint64_t counter;
 	uint32_t regs_crc;
-	uint32_t fregs_crc;
 	std::array<uint64_t, 32> regs;
+	std::array<uint64_t, 32> fregs;
 };
 static std::vector<Record>* g_log = nullptr;
 static std::string* g_output = nullptr;
@@ -31,6 +32,15 @@ static uint32_t crc(const void* data, size_t len) {
 	return h;
 }
 
+// WebAssembly does not specify the sign and payload of a NaN that arithmetic
+// results in. Every other bit has to be the same.
+static bool same_freg(uint64_t a, uint64_t b) {
+	const auto nan64 = [] (uint64_t v) { return (v & ~(1ull << 63)) > 0x7FF0000000000000ull; };
+	const auto nan32 = [] (uint64_t v) { return (v & 0x7FFFFFFF) > 0x7F800000; };
+	return a == b || (nan64(a) && nan64(b))
+		|| ((a >> 32) == (b >> 32) && nan32(a) && nan32(b));
+}
+
 static void record(Machine& m, uint64_t sysno) {
 	if (g_log == nullptr) return;
 	Record r;
@@ -39,7 +49,7 @@ static void record(Machine& m, uint64_t sysno) {
 	r.counter = m.instruction_counter();
 	for (int i = 0; i < 32; i++) r.regs[i] = m.cpu.reg(i);
 	r.regs_crc = crc(r.regs.data(), sizeof(r.regs));
-	r.fregs_crc = crc(&m.cpu.registers().getfl(0), 32 * sizeof(m.cpu.registers().getfl(0)));
+	for (int i = 0; i < 32; i++) r.fregs[i] = m.cpu.registers().getfl(i).i64;
 	g_log->push_back(r);
 }
 
@@ -177,14 +187,15 @@ int main(int argc, char** argv)
 	for (size_t i = 0; i < n && failures < 5; i++) {
 		const auto& x = a.log[i];
 		const auto& y = b.log[i];
+		const bool fregs_ok = std::equal(x.fregs.begin(), x.fregs.end(), y.fregs.begin(), same_freg);
 		const bool counter_ok = !counting || x.counter == y.counter;
 		if (x.pc != y.pc || x.sysno != y.sysno || x.regs_crc != y.regs_crc
-			|| x.fregs_crc != y.fregs_crc || !counter_ok)
+			|| !fregs_ok || !counter_ok)
 		{
 			printf("MISMATCH at system call #%zu: pc 0x%" PRIx64 " vs 0x%" PRIx64 ", sysno %" PRIu64 " vs %" PRIu64
 				", counter %" PRIu64 " vs %" PRIu64 "%s\n",
 				i, x.pc, y.pc, x.sysno, y.sysno, x.counter, y.counter,
-				x.fregs_crc != y.fregs_crc ? ", FP registers differ" : "");
+				fregs_ok ? "" : ", FP registers differ");
 			for (int r = 0; r < 32; r++)
 				if (x.regs[r] != y.regs[r])
 					printf("  x%d: 0x%" PRIx64 " vs 0x%" PRIx64 "\n", r, x.regs[r], y.regs[r]);

@@ -770,14 +770,17 @@ if constexpr (SCAN_FOR_GP) {
 
 	// Insert the ELF entry point as the first global jump location
 	const auto elf_entry = machine().memory.start_address();
-	if (elf_entry >= basepc && elf_entry < endbasepc)
+	if (elf_entry >= basepc && elf_entry < endbasepc) {
 		global_jump_locations.insert(elf_entry);
+		out.data_jump_targets.insert(elf_entry);
+	}
 	// Speculate that the first instruction is a jump target
 	global_jump_locations.insert(exec.exec_begin());
 
 	for (auto address : options.translator_jump_hints) {
 		if (address >= basepc && address < endbasepc) {
 			global_jump_locations.insert(address);
+			out.data_jump_targets.insert(address);
 		}
 	}
 	// Indirect jump targets referenced from data: switch tables (32-bit
@@ -802,6 +805,7 @@ if constexpr (SCAN_FOR_GP) {
 				const auto consider = [&] (uint64_t value) {
 					if (value >= basepc && value < endbasepc && (value & ALIGN_MASK) == 0) {
 						found += global_jump_locations.insert(address_t(value)).second;
+						out.data_jump_targets.insert(address_t(value));
 					}
 				};
 				// Small programs keep .rodata in the executable segment, so

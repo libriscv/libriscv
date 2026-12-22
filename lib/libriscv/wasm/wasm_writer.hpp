@@ -74,6 +74,13 @@ namespace riscv::wasm
 		}
 		void ret()  { u8(0x0F); }
 		void call(uint32_t func) { u8(0x10); u32(func); }
+		// A call with room for a function index that is written later
+		void call_patched(size_t leb_bytes) { u8(0x10); data.resize(data.size() + leb_bytes); }
+		void patch_u32(size_t off, uint32_t v, size_t leb_bytes) {
+			for (size_t i = 0; i < leb_bytes; i++, v >>= 7)
+				data[off + i] = (v & 0x7F) | ((i + 1 < leb_bytes) ? 0x80 : 0);
+		}
+		void call_indirect(uint32_t type) { u8(0x11); u32(type); u32(0); }
 		void drop() { u8(0x1A); }
 		void select() { u8(0x1B); }
 
@@ -93,6 +100,7 @@ namespace riscv::wasm
 		void i64_load16_u(uint32_t off) { mem(0x33, 1, off); }
 		void i64_load32_s(uint32_t off) { mem(0x34, 2, off); }
 		void i64_load32_u(uint32_t off) { mem(0x35, 2, off); }
+		void i32_load16_u(uint32_t off) { mem(0x2F, 1, off); }
 		void i32_store(uint32_t off)    { mem(0x36, 2, off); }
 		void i64_store(uint32_t off)    { mem(0x37, 3, off); }
 		void f32_store(uint32_t off)    { mem(0x38, 2, off); }
@@ -108,6 +116,8 @@ namespace riscv::wasm
 
 		void op(uint8_t opcode) { u8(opcode); }
 		void op_fc(uint32_t sub) { u8(0xFC); u32(sub); }
+		void op_fd(uint32_t sub) { u8(0xFD); u32(sub); }
+		void op_fd_lane(uint32_t sub, uint8_t lane) { op_fd(sub); u8(lane); }
 	};
 
 	// Opcodes without immediates (Code::op)
@@ -124,9 +134,9 @@ namespace riscv::wasm
 		I64_CLZ = 0x79, I64_CTZ = 0x7A, I64_POPCNT = 0x7B, I64_ADD = 0x7C, I64_SUB = 0x7D, I64_MUL = 0x7E,
 		I64_DIV_S = 0x7F, I64_DIV_U = 0x80, I64_REM_S = 0x81, I64_REM_U = 0x82, I64_AND = 0x83, I64_OR = 0x84,
 		I64_XOR = 0x85, I64_SHL = 0x86, I64_SHR_S = 0x87, I64_SHR_U = 0x88, I64_ROTL = 0x89, I64_ROTR = 0x8A,
-		F32_ABS = 0x8B, F32_NEG = 0x8C, F32_SQRT = 0x91, F32_ADD = 0x92, F32_SUB = 0x93, F32_MUL = 0x94,
+		F32_ABS = 0x8B, F32_NEG = 0x8C, F32_CEIL = 0x8D, F32_FLOOR = 0x8E, F32_NEAREST = 0x90, F32_SQRT = 0x91, F32_ADD = 0x92, F32_SUB = 0x93, F32_MUL = 0x94,
 		F32_DIV = 0x95, F32_MIN = 0x96, F32_MAX = 0x97, F32_COPYSIGN = 0x98,
-		F64_ABS = 0x99, F64_NEG = 0x9A, F64_SQRT = 0x9F, F64_ADD = 0xA0, F64_SUB = 0xA1, F64_MUL = 0xA2,
+		F64_ABS = 0x99, F64_NEG = 0x9A, F64_CEIL = 0x9B, F64_FLOOR = 0x9C, F64_NEAREST = 0x9E, F64_SQRT = 0x9F, F64_ADD = 0xA0, F64_SUB = 0xA1, F64_MUL = 0xA2,
 		F64_DIV = 0xA3, F64_MIN = 0xA4, F64_MAX = 0xA5, F64_COPYSIGN = 0xA6,
 		I32_WRAP_I64 = 0xA7, I32_TRUNC_F32_S = 0xA8, I32_TRUNC_F64_S = 0xAA,
 		I64_EXTEND_I32_S = 0xAC, I64_EXTEND_I32_U = 0xAD,
@@ -142,6 +152,13 @@ namespace riscv::wasm
 	enum OpFC : uint32_t {
 		I32_TRUNC_SAT_F32_S = 0, I32_TRUNC_SAT_F32_U = 1, I32_TRUNC_SAT_F64_S = 2, I32_TRUNC_SAT_F64_U = 3,
 		I64_TRUNC_SAT_F32_S = 4, I64_TRUNC_SAT_F32_U = 5, I64_TRUNC_SAT_F64_S = 6, I64_TRUNC_SAT_F64_U = 7,
+	};
+
+	// 0xFD-prefixed: SIMD
+	enum OpFD : uint32_t {
+		F32X4_SPLAT = 0x13, F64X2_SPLAT = 0x14, F32X4_EXTRACT_LANE = 0x1F, F64X2_EXTRACT_LANE = 0x21,
+		F32X4_RELAXED_MADD = 0x105, F32X4_RELAXED_NMADD = 0x106,
+		F64X2_RELAXED_MADD = 0x107, F64X2_RELAXED_NMADD = 0x108,
 	};
 
 	enum Section : uint8_t {
