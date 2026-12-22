@@ -15,7 +15,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <sys/stat.h>
-#if defined(__linux__) && INTPTR_MAX == INT64_MAX
+#if defined(__linux__)
 #include <sys/socket.h>
 #include <sys/uio.h>
 #endif
@@ -316,6 +316,28 @@ TEST_CASE("C5: nanosleep is clamped and penalized", "[Security]")
 	REQUIRE(machine.return_value<int>() == -22); // -EINVAL
 }
 
+TEST_CASE("nanosleep rejects out-of-range tv_nsec", "[Security]")
+{
+	const auto binary = load_file(cwd + "/elf/newlib-rv64gb-hello-world");
+
+	riscv::Machine<RISCV64> machine { binary, { .memory_max = MAX_MEMORY } };
+	machine.setup_linux_syscalls(false, false);
+
+	const auto ts_addr = machine.memory.mmap_allocate(4096);
+	REQUIRE(ts_addr != 0);
+
+	struct kernel_timespec { int64_t tv_sec; int64_t tv_nsec; };
+	const kernel_timespec ts { .tv_sec = 0, .tv_nsec = 1'000'000'000 };
+	machine.memory.memcpy(ts_addr, &ts, sizeof(ts));
+
+	auto& cpu = machine.cpu;
+	cpu.reg(riscv::REG_ARG0) = ts_addr;
+	cpu.reg(riscv::REG_ARG1) = 0x0; // rem = NULL
+
+	machine.system_call(101); // nanosleep
+	REQUIRE(machine.return_value<int>() == -22); // -EINVAL
+}
+
 // =============================================================================
 // C6: getcwd throws a machine exception when file descriptors are disabled
 //
@@ -422,6 +444,51 @@ TEST_CASE("sendmmsg accepts 129 messages", "[LinuxSyscall]")
 		REQUIRE(::recv(receiver_host_fd, &received, 1, 0) == 1);
 		REQUIRE(received == payload[i]);
 	}
+}
+#endif
+
+#if defined(__linux__)
+TEST_CASE("recvfrom ignores addrlen when src_addr is NULL", "[LinuxSyscall]")
+{
+	static const std::vector<uint8_t> empty;
+	Machine<RISCV64> machine { empty, { .memory_max = MAX_MEMORY } };
+	machine.setup_linux_syscalls(false, true);
+	machine.fds().permit_sockets = true;
+	int sockets[2];
+	REQUIRE(::socketpair(AF_UNIX, SOCK_DGRAM, 0, sockets) == 0);
+	const int sender = machine.fds().assign_socket(sockets[0]);
+	const int receiver = machine.fds().assign_socket(sockets[1]);
+	const char payload = 'x';
+	REQUIRE(::send(machine.fds().translate(sender), &payload, 1, 0) == 1);
+
+	const auto buffer = machine.memory.mmap_allocate(4096);
+	const auto addrlen = buffer + 8;
+	const auto blocked_addrlen = machine.memory.mmap_allocate(4096);
+	machine.memory.write<char>(buffer, '\0');
+	machine.memory.write<socklen_t>(addrlen, 0x5a5a);
+	machine.memory.write<socklen_t>(blocked_addrlen, 0x5a5a);
+	machine.memory.set_page_attr(blocked_addrlen, 4096,
+		{.read = true, .write = false, .exec = false});
+	auto& cpu = machine.cpu;
+	cpu.reg(REG_ARG0) = receiver;
+	cpu.reg(REG_ARG1) = buffer;
+	cpu.reg(REG_ARG2) = 1;
+	cpu.reg(REG_ARG3) = 0;
+	cpu.reg(REG_ARG4) = 0;
+	cpu.reg(REG_ARG5) = addrlen;
+	machine.system_call(207); // recvfrom
+
+	REQUIRE(machine.return_value<ssize_t>() == 1);
+	REQUIRE(machine.memory.read<char>(buffer) == payload);
+	CHECK(machine.memory.read<socklen_t>(addrlen) == 0x5a5a);
+
+	const char second_payload = 'y';
+	REQUIRE(::send(machine.fds().translate(sender), &second_payload, 1, 0) == 1);
+	cpu.reg(REG_ARG0) = receiver;
+	cpu.reg(REG_ARG5) = blocked_addrlen; // read-only guest memory
+	CHECK_NOTHROW(machine.system_call(207));
+	CHECK(machine.return_value<ssize_t>() == 1);
+	CHECK(machine.memory.read<char>(buffer) == second_payload);
 }
 #endif
 
@@ -769,22 +836,18 @@ TEST_CASE("C11: overlapping execute segments do not accumulate", "[Security]")
 	REQUIRE(one_copy < 10 * AREA_LEN);
 
 	uint64_t end = AREA + AREA_LEN;
-	for (size_t i = 1; i < RISCV_MAX_EXECUTE_SEGS; i++)
+	for (size_t i = 1; i < 2 * RISCV_MAX_EXECUTE_SEGS; i++)
 	{
 		machine.memory.set_page_attr(end, 0x1000, RWX);
 		execute_at(machine, end);
 		end += 0x1000;
 		REQUIRE(!machine.instruction_limit_reached());
-		REQUIRE(machine.memory.execute_segments_count() == i + 1);
+		REQUIRE(machine.memory.execute_segments_count() == 2);
 		REQUIRE(machine.memory.execute_segments_memory() < main + one_copy + one_copy / 16);
 		auto& segment = machine.memory.exec_segment_for(AREA);
 		REQUIRE(segment->exec_begin() == AREA);
 		REQUIRE(segment->exec_end() == end);
 	}
-	// Evicted slots stay taken
-	machine.memory.set_page_attr(end, 0x1000, RWX);
-	REQUIRE_THROWS_WITH(execute_at(machine, end),
-		Catch::Matchers::ContainsSubstring("Max execute segments"));
 }
 
 TEST_CASE("C11: execute segments are bounded by their memory limit", "[Security]")

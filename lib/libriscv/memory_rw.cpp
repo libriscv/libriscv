@@ -62,11 +62,14 @@ namespace riscv
 		auto it = pages().find(pageno);
 		if (it != pages().end()) {
 			auto& page = it->second;
-			// Keep non-owning and is_cow attributes
-			const bool is_cow = page.attr.is_cow;
+			const bool was_writable = page.attr.write;
+			const bool was_cow = page.attr.is_cow;
+			const bool foreign = this->is_foreign_page(pageno, page);
 			page.attr.apply_regular_attributes(attr);
-			// If the page becomes writable and holds the CoW-page data, it's also copy-on-write
-			if (is_cow || (attr.write && page.is_cow_page())) {
+			page.attr.is_cow = false;
+			// CoW requires write permission. Keep direct writes enabled for
+			// existing writable mappings.
+			if (attr.write && !was_writable && (was_cow || foreign)) {
 				page.attr.is_cow = true;
 				page.attr.write = false;
 			}
@@ -211,6 +214,14 @@ namespace riscv
 		if (page.attr.is_cow) {
 			memory.m_page_write_handler(memory, pageno, page);
 			// The page has new data now, and the old data may be cached
+			memory.invalidate_cache(pageno, &page);
+		} else if (!page.attr.write && memory.is_foreign_page(pageno, page)) {
+			if (!ignore_protections)
+				protection_fault(addr);
+			// Detach shared backing before zeroing and restore the original protections.
+			const PageAttributes attr = page.attr;
+			memory.detach_page(pageno, page);
+			page.attr.apply_regular_attributes(attr);
 			memory.invalidate_cache(pageno, &page);
 		}
 		const size_t offset = addr & (Page::size()-1);
@@ -369,9 +380,39 @@ namespace riscv
 	}
 
 	template <int W>
-	void Memory<W>::default_page_write(Memory<W>&, address_t, Page& page)
+	void Memory<W>::default_page_write(Memory<W>& memory, address_t pageno, Page& page)
 	{
+		memory.detach_page(pageno, page);
+	}
+
+	template <int W>
+	void Memory<W>::detach_page(address_t pageno, Page& page)
+	{
+		if (this->is_own_arena_page(pageno, page)) {
+			page.attr.write = true;
+			page.attr.is_cow = false;
+			return;
+		}
+		// Flat arena accesses bypass the page table, so copy into the arena slot.
+		if (flat_readwrite_arena && m_arena.data != nullptr && pageno < m_arena.pages) {
+			page.write_to_another(&m_arena.data[pageno]);
+			return;
+		}
 		page.make_writable();
+	}
+
+	template <int W>
+	bool Memory<W>::is_own_arena_page(address_t pageno, const Page& page) const noexcept
+	{
+		return m_arena.data != nullptr && pageno < m_arena.pages
+			&& page.m_page.get() == &m_arena.data[pageno];
+	}
+
+	template <int W>
+	bool Memory<W>::is_foreign_page(address_t pageno, const Page& page) const noexcept
+	{
+		return page.is_cow_page()
+			|| (page.attr.non_owning && !this->is_own_arena_page(pageno, page));
 	}
 
 	template <int W>

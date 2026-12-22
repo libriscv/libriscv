@@ -3568,9 +3568,9 @@ void Emitter<W>::emit()
 				this->load_register(i);
 			this->store_registers(this->dirty_registers()
 				& (Dyncall::arg_mask(inputs) | Dyncall::arg_mask(outputs)));
-			// Publish PC even without a budget: diagnostics attribute host calls
-			// to this instruction. Counters are synchronized only when enabled.
+#ifdef RISCV_DYNCALL_PC
 			code += "cpu->pc = " + PCRELS(0) + ";\n";
+#endif
 			if (!tinfo.ignore_instruction_limit) {
 				code += "INS_COUNTER(cpu) = ic; MAX_COUNTER(cpu) = max_ic;\n";
 			}

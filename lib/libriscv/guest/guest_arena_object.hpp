@@ -74,8 +74,7 @@ struct ScopedArenaObject {
 	}
 
 	~ScopedArenaObject() {
-		this->free_standard_types();
-		m_machine->arena().free(this->m_addr);
+		this->release_noexcept();
 	}
 
 	T& operator*() { return *m_ptr; }
@@ -135,7 +134,9 @@ struct ScopedArenaObject {
 	}
 
 	ScopedArenaObject& operator=(ScopedArenaObject&& other) {
-		this->free_standard_types();
+		if (this == &other)
+			return *this;
+		this->release_noexcept();
 		this->m_machine = other.m_machine;
 		this->m_addr = other.m_addr;
 		this->m_ptr = other.m_ptr;
@@ -153,6 +154,21 @@ private:
 			}
 			this->m_ptr = m_machine->memory.template memarray<T>(this->m_addr, 1);
 		}
+	}
+	// Guest writes can invalidate container metadata. Try to free the object
+	// allocation even if freeing its contents throws.
+	void release_noexcept() noexcept {
+		try {
+			this->free_standard_types();
+		} catch (...) {}
+		if (this->m_addr != 0) {
+			// The guest may have freed the object already.
+			try {
+				m_machine->arena().free(this->m_addr);
+			} catch (...) {}
+		}
+		this->m_addr = 0;
+		this->m_ptr = nullptr;
 	}
 	void free_standard_types() {
 		if constexpr (is_guest_datatype<W, T>::value) {

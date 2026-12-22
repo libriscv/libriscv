@@ -543,3 +543,86 @@ TEST_CASE("Repeated FENCE.I does not rebuild the main segment", "[SelfModify]")
 	// Rebuilding the program on every flush costs seconds, not milliseconds
 	REQUIRE(ms < 2000.0);
 }
+
+// The syscall preempts into a function on the same RWX page. FENCE.I
+// invalidates the segment while the outer dispatch still holds its decoder state.
+static const std::string PREEMPT_STALE_GUEST = R"M(
+#define uintptr_t __UINTPTR_TYPE__
+typedef long (*outerfunc)(long);
+
+static long syscall(long n, long arg0);
+static long syscall6(long n, long a, long b, long c, long d, long e, long f);
+
+int main()
+{
+	long page = syscall6(222, 0, 4096, 7, 34, -1, 0);
+	if (page <= 0)
+		syscall(93, 0);
+
+	volatile unsigned *code = (volatile unsigned *)(uintptr_t)page;
+	// outer(page)
+	code[0] = 0x1F400893; // addi a7, x0, 500
+	code[1] = 0x00000073; // ecall
+	code[2] = 0x00150513; // addi a0, a0, 1
+	code[3] = 0x00008067; // ret
+	// inner() at page + 16
+	code[4] = 0x0000100F; // fence.i
+	code[5] = 0x00700513; // addi a0, x0, 7
+	code[6] = 0x00008067; // ret
+	__asm__ volatile ("fence.i" ::: "memory");
+
+	outerfunc fn = (outerfunc)(uintptr_t)page;
+	long sum = 0;
+	for (int i = 0; i < 20; i++)
+		sum += fn(page);
+	syscall(93, sum);
+}
+
+long syscall(long n, long arg0) {
+	register long a0 __asm__("a0") = arg0;
+	register long syscall_id __asm__("a7") = n;
+
+	__asm__ volatile ("scall" : "+r"(a0) : "r"(syscall_id));
+
+	return a0;
+}
+long syscall6(long n, long a, long b, long c, long d, long e, long f) {
+	register long a0 __asm__("a0") = a;
+	register long a1 __asm__("a1") = b;
+	register long a2 __asm__("a2") = c;
+	register long a3 __asm__("a3") = d;
+	register long a4 __asm__("a4") = e;
+	register long a5 __asm__("a5") = f;
+	register long syscall_id __asm__("a7") = n;
+
+	__asm__ volatile ("scall" : "+r"(a0)
+		: "r"(a1), "r"(a2), "r"(a3), "r"(a4), "r"(a5), "r"(syscall_id));
+
+	return a0;
+})M";
+
+TEST_CASE("Preempted dispatch resumes after a FENCE.I rebuild", "[SelfModify]")
+{
+	const auto binary = build_and_load(PREEMPT_STALE_GUEST);
+
+	Machine<RISCV64>::install_syscall_handler(500,
+	[] (Machine<RISCV64>& machine) {
+		const auto [page] = machine.sysargs<address_type<RISCV64>>();
+		machine.set_result(machine.preempt(MAX_INSTRUCTIONS, page + 16));
+	});
+
+	auto run = [&] (bool counted) {
+		riscv::Machine<RISCV64> machine { binary, { .memory_max = MAX_MEMORY } };
+		machine.setup_linux_syscalls();
+		machine.setup_linux({"preempt_stale"}, {"LC_TYPE=C", "LC_ALL=C", "USER=root"});
+		if (counted)
+			machine.simulate(MAX_INSTRUCTIONS);
+		else
+			machine.simulate<false>(MAX_INSTRUCTIONS);
+
+		REQUIRE(machine.return_value<long>() == 20 * 8);
+		REQUIRE(machine.memory.execute_segments_count() <= 3);
+	};
+	run(true);
+	run(false);
+}

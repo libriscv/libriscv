@@ -83,6 +83,9 @@ _libriscv_ is primarily configured using CMake options:
 > RISCV_FCSR
 - Enable floating-point rounding mode emulation, as well as extra NaN-handling.
 
+> RISCV_DYNCALL_PC
+- Publish the exact PC of a dyncall instruction before calling handler.
+
 > RISCV_EXPERIMENTAL
 - Enable or reveal experimental features. Extra options revealed must be separately enabled to take effect.
 

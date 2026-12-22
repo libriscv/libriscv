@@ -34,21 +34,20 @@ struct alignas(guest_word_align<W>) GuestStdString {
 
 	bool empty() const noexcept { return size == 0; }
 
-	/// @brief View the characters, wherever they live.
-	/// @note ptr (_M_p) decides, not the size: libstdc++ points it at the inline
-	/// buffer for a short string and at a heap block otherwise, and a string that
-	/// was allocated big and then shrunk keeps its heap block. The inline union of
-	/// such a string holds the capacity, not characters.
-	/// A null ptr is a host-side object with no guest address yet (see set_string),
-	/// which is the only case where the characters are inline in this struct.
+	/// libstdc++ can retain heap storage after shrinking below the SSO limit.
+	/// Host-created strings without a guest address use a null ptr for inline
+	/// storage. Check the SSO limit because guests can also supply a null ptr.
 	std::string_view to_view(const machine_t& machine, std::size_t max_len = 16UL << 20) const
 	{
 		if (this->size > max_len)
 			throw std::runtime_error("Guest std::string too large (size > 16MB)");
 		if (this->size == 0)
 			return std::string_view();
-		if (this->ptr == 0)
+		if (this->ptr == 0) {
+			if (this->size > SSO)
+				throw std::runtime_error("Guest std::string with a null data pointer exceeds the SSO limit");
 			return std::string_view(data, size);
+		}
 		return machine.memory.memview(ptr, size);
 	}
 

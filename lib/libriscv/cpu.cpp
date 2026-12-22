@@ -157,7 +157,12 @@ restart_next_execute_segment:
 			if (UNLIKELY(pc == this->m_stale_restart_pc))
 				trigger_exception(EXECUTION_LOOP_DETECTED, pc);
 			this->m_stale_restart_pc = pc;
-			machine().memory.evict_execute_segment(*this->m_exec);
+			auto& stale = *this->m_exec;
+			// Clear the CPU's pointer before eviction in case rebuilding throws.
+			this->m_exec = empty_execute_segment().get();
+			// A dispatch suspended in preempt() still references this decoder cache.
+			if (stale.preemptive_executors() == 0)
+				machine().memory.evict_execute_segment(stale);
 		}
 
 		// Find decoded execute segment via override
