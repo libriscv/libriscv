@@ -138,9 +138,13 @@ def bytecode_list(compressed, translator, asmjit, fused):
           'RV32I_BC_OP_REM', 'RV32I_BC_OP_REMU', 'RV32I_BC_OP_SRA', 'RV32I_BC_OP_ZEXT_H',
           'RV32I_BC_OP_SH1ADD', 'RV32I_BC_OP_SH2ADD', 'RV32I_BC_OP_SH3ADD',
           'RV32I_BC_SEXT_B', 'RV32I_BC_SEXT_H', 'RV32I_BC_BSETI', 'RV32I_BC_BEXTI',
+          # Not emitted by the decoder for this dispatch, see extended_bytecodes
+          'RV32I_BC_RORI', 'RV32I_BC_OP_ANDN', 'RV32I_BC_OP_MIN', 'RV32I_BC_OP_MINU',
+          'RV32I_BC_OP_MAX', 'RV32I_BC_OP_MAXU',
           'RV64I_BC_ADDIW', 'RV64I_BC_SLLIW', 'RV64I_BC_SRLIW', 'RV64I_BC_SRAIW',
           'RV64I_BC_OP_ADDW', 'RV64I_BC_OP_SUBW', 'RV64I_BC_OP_MULW',
-          'RV64I_BC_OP_ADD_UW', 'RV64I_BC_OP_SH1ADD_UW', 'RV64I_BC_OP_SH2ADD_UW']
+          'RV64I_BC_OP_ADD_UW', 'RV64I_BC_OP_SH1ADD_UW', 'RV64I_BC_OP_SH2ADD_UW',
+          'RV64I_BC_RORIW', 'RV64I_BC_OP_SLLW', 'RV64I_BC_OP_SRLW']
     if compressed:
         bc += ['RV32C_BC_ADDI', 'RV32C_BC_LI', 'RV32C_BC_MV', 'RV32C_BC_SLLI',
                'RV32C_BC_BEQZ', 'RV32C_BC_BNEZ', 'RV32C_BC_JMP', 'RV32C_BC_JR',
@@ -153,7 +157,7 @@ def bytecode_list(compressed, translator, asmjit, fused):
     bc += ['RV32I_BC_SYSCALL', 'RV32I_BC_DYNCALL', 'RV32I_BC_STOP',
            'RV32F_BC_FLW', 'RV32F_BC_FLD', 'RV32F_BC_FSW', 'RV32F_BC_FSD',
            'RV32F_BC_FADD', 'RV32F_BC_FSUB', 'RV32F_BC_FMUL', 'RV32F_BC_FDIV',
-           'RV32F_BC_FMADD', 'RV32I_BC_FUNCTION', 'RV32I_BC_FUNCBLOCK']
+           'RV32F_BC_FMADD', 'RV32F_BC_FMSUB', 'RV32I_BC_FUNCTION', 'RV32I_BC_FUNCBLOCK']
     if translator:
         bc += ['RV32I_BC_TRANSLATOR']
     if asmjit:

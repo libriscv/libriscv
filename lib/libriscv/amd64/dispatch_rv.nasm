@@ -28,7 +28,7 @@
 ;; these frames. Every bytecode has a handler, so the dispatch only returns to
 ;; C++ to stop, to change execute segment or to throw.
 ;;
-;; Requires BMI2 (rorx), AVX and FMA3. C++ checks for them at run-time.
+;; Requires BMI1 (andn), BMI2 (rorx), AVX and FMA3
 ;;
 ;; What bounds an interpreter like this on Zen 4 (fib, ~2.4 host cycles per
 ;; guest instruction, 2.3 G instr/s, from 4.2 for the C++ dispatch):
@@ -226,6 +226,7 @@ DEFAULT REL
 ;; continue, otherwise an EXIT_* code with ctx->pc set. It also refreshes the
 ;; arena boundaries in the context, as they can change in any system call.
 extern %[PFX]call
+extern %[PFX]call_function
 
 %define RWREAD_BEGIN 0x1000
 
@@ -386,37 +387,44 @@ extern %[PFX]call
 	add rbx, %1
 	jmp %[PFX]%[FUSE_TO]_%[COLOR]
 %endmacro
-%macro NEXT_INSTR 0
-%ifdef FUSE_TO
-	NEXT_FUSED I4
-%else
-	NEXT I4
+;; Merged pairs (see FUSED): the body of the second instruction directly
+;; follows the first one. The decoder pointer stays at the first entry, and
+;; the second one is at OFS bytes from it, so that one dispatch is enough.
+%define OFS 0
+%macro ENTRY_RDX 0      ; rdx = the entry of this instruction
+%if OFS
+	mov rdx, [rbx + OFS]
 %endif
+%endmacro
+%macro ENTRY_RDI 0      ; rdi = the entry of this instruction, for NEXT_SELF
+%ifndef MERGED
+	mov rdi, rdx
+%endif
+%endmacro
+%macro NEXT_ANY 2   ; %1 = the length of this instruction, %2 = 1 for memory handlers
+%ifdef MERGE_FIRST
+	;; Continue with the body of the second instruction, which follows
+%elifdef FUSE_TO
+	NEXT_FUSED %1
+%elifdef MERGED
+	NEXT OFS + %1
+%elif %2
+	NEXT_SELF %1
+%else
+	NEXT %1
+%endif
+%endmacro
+%macro NEXT_INSTR 0
+	NEXT_ANY I4, 0
 %endmacro
 %macro NEXT_MEM_INSTR 0
-%ifdef FUSE_TO
-	NEXT_FUSED I4
-%elifndef NO_SELF_MEM
-	NEXT_SELF I4
-%else
-	NEXT I4
-%endif
+	NEXT_ANY I4, 1
 %endmacro
 %macro NEXT_MEM_C_INSTR 0
-%ifdef FUSE_TO
-	NEXT_FUSED I2
-%elifndef NO_SELF_MEM
-	NEXT_SELF I2
-%else
-	NEXT I2
-%endif
+	NEXT_ANY I2, 1
 %endmacro
 %macro NEXT_C_INSTR 0
-%ifdef FUSE_TO
-	NEXT_FUSED I2
-%else
-	NEXT I2
-%endif
+	NEXT_ANY I2, 0
 %endmacro
 
 ;; Dispatch the decoder entry at rbx, which begins a block (the target of a
@@ -489,6 +497,11 @@ extern %[PFX]call
 	shr %1, PC2DEC
 %endmacro
 
+%if COMPRESSED
+%define STUB_GRAN 2
+%else
+%define STUB_GRAN 4
+%endif
 ;; Branch by the signed 16-bit byte offset in the instruction.
 ;; %1 = 1: the branch may go backwards, so check the counter first
 %macro TAKE_BRANCH 0-1 0
@@ -545,14 +558,26 @@ extern %[PFX]call
 ;; holds. The jump goes to a stub after the end of the handler, so that it
 ;; can be a short one: handlers have to fit in 64 bytes.
 %macro FALLBACK_IF 1   ; %1 = jcc
+%if OFS
+	%1 CUR_FALLBACK %+ 2
+	%define NEED_FALLBACK2
+	%assign FALLBACK2_OFS OFS
+%else
 	%1 CUR_FALLBACK
 	%define NEED_FALLBACK
+%endif
 %endmacro
 %macro FLUSH_FALLBACK 0
 %ifdef NEED_FALLBACK
 CUR_FALLBACK:
 	jmp FALLBACK_TARGET
 	%undef NEED_FALLBACK
+%endif
+%ifdef NEED_FALLBACK2
+CUR_FALLBACK %+ 2:
+	add rbx, FALLBACK2_OFS  ; the second instruction of a merged pair
+	jmp FALLBACK2_TARGET
+	%undef NEED_FALLBACK2
 %endif
 %ifdef NEED_OVERFLOW_RBX
 CUR_HANDLER %+ _overflow_rbx:
@@ -570,11 +595,14 @@ section RODATA_SECTION
 global %[PFX]ncopies
 %[PFX]ncopies: dd NCOPIES
 
+;; HALIGN needs the section to be at least as aligned as the handlers. The
+;; speed of indirect jumps also depends on where the handlers are, by up to 9%
+;; in call-heavy programs (Zen 4). Aligning to a page keeps their placement
+;; from changing with the size of the code that is linked before them.
 %if WIN64
-;; HALIGN needs the section to be at least as aligned as the handlers
-section .text code align=64
+section .text code align=4096
 %else
-section .text
+section .text align=4096
 %endif
 
 ;; uint32_t <prefix>dispatch(AsmDispatchContext* ctx)
@@ -740,7 +768,11 @@ call_goto:
 %endif
 	mov rdx, rbx            ; decoder entry
 	mov r8d, %1
+%ifidn %1, KIND_FUNCTION
+	call %[PFX]call_function
+%else
 	call %[PFX]call
+%endif
 	mov r11, R11_SLOT
 %else
 	push r11
@@ -752,7 +784,11 @@ call_goto:
 %endif
 	mov rsi, rbx            ; decoder entry
 	mov edx, %1
+%ifidn %1, KIND_FUNCTION
+	call %[PFX]call_function wrt ..plt
+%else
 	call %[PFX]call wrt ..plt
+%endif
 	pop RREGS
 	pop r11
 %endif
@@ -844,21 +880,21 @@ do_c_fallback:
 %endmacro
 
 %macro ITYPE_LOAD_SRC 0   ; xax = REG(rs2), edx = rd
-	movzx ecx, byte [rbx + 6]
-	movzx edx, byte [rbx + 7]
+	movzx ecx, byte [rbx + OFS + 6]
+	movzx edx, byte [rbx + OFS + 7]
 	mov xax, REG(rcx)
 %endmacro
 %macro OP_LOAD 0   ; xax = REG(rs1), xcx = REG(rs2), edx = rd
-	movzx eax, byte [rbx + 7]
-	movzx ecx, byte [rbx + 6]
-	movzx edx, word [rbx + 4]
+	movzx eax, byte [rbx + OFS + 7]
+	movzx ecx, byte [rbx + OFS + 6]
+	movzx edx, word [rbx + OFS + 4]
 	mov xax, REG(rax)
 	mov xcx, REG(rcx)
 %endmacro
 %macro OP_LOAD32 0   ; eax = low half of REG(rs1), ecx = of REG(rs2), edx = rd
-	movzx eax, byte [rbx + 7]
-	movzx ecx, byte [rbx + 6]
-	movzx edx, word [rbx + 4]
+	movzx eax, byte [rbx + OFS + 7]
+	movzx ecx, byte [rbx + OFS + 6]
+	movzx edx, word [rbx + OFS + 4]
 	mov eax, REG32(rax)
 	mov ecx, REG32(rcx)
 %endmacro
@@ -893,7 +929,18 @@ do_c_fallback:
 	%1 %%taken
 	NOT_TAKEN NEXT_BLOCK_INSTR
 %%taken:
-	TAKE_BRANCH %2
+%if %2
+	movsx rax, word [rbx + 4]
+	test eax, eax
+	jg %%forward
+	jmp [RBTAB + rax * (8 / STUB_GRAN)]
+%%forward:
+	lea rbx, [rbx + rax * BRSCALE]
+	CHECK_OVERFLOW_RBX
+	DISPATCH_BLOCK
+%else
+	TAKE_BRANCH 0
+%endif
 %endmacro
 %macro BRANCH_BACKWARD 1   ; %1 = jcc taken when the branch is NOT taken
 	movzx eax, byte [rbx + 7]
@@ -926,16 +973,16 @@ do_c_fallback:
 ;; A 32-bit add truncates the address for free, which is uint32_t(address) in
 ;; Memory::read; RV32 addresses do not have more bits than that anyway.
 %macro ARENA_ADDRESS 1
-	mov rdi, rdx
-	movzx ecx, byte [rbx + %1]
+	ENTRY_RDI
+	movzx ecx, byte [rbx + OFS + %1]
 %if XLEN == 32 || ARENA_BITS <= 32
-	movsx eax, word [rbx + 4]
+	movsx eax, word [rbx + OFS + 4]
 	add eax, dword [RREGS + rcx * XB]
 %if ARENA_BITS < 32
 	and eax, (1 << ARENA_BITS) - 1
 %endif
 %else
-	movsx rax, word [rbx + 4]
+	movsx rax, word [rbx + OFS + 4]
 	add rax, REG(rcx)
 	and rax, r8             ; the mask, see LOAD_ARENA_BOUNDS
 %endif
@@ -950,9 +997,9 @@ do_c_fallback:
 ;; xax = guest address REG(rs @%1) + imm16, or go to the fallback when it is
 ;; not readable in the flat arena
 %macro READ_ADDRESS 1
-	mov rdi, rdx
-	movzx ecx, byte [rbx + %1]
-	movsx xax, word [rbx + 4]
+	ENTRY_RDI
+	movzx ecx, byte [rbx + OFS + %1]
+	movsx xax, word [rbx + OFS + 4]
 	add xax, REG(rcx)
 	lea xcx, [rax - RWREAD_BEGIN]
 	cmp xcx, xr8
@@ -960,9 +1007,9 @@ do_c_fallback:
 %endmacro
 ;; Same for writes: xax = guest address REG(rs @%1) + imm16
 %macro WRITE_ADDRESS 1
-	mov rdi, rdx
-	movzx ecx, byte [rbx + %1]
-	movsx xax, word [rbx + 4]
+	ENTRY_RDI
+	movzx ecx, byte [rbx + OFS + %1]
+	movsx xax, word [rbx + OFS + 4]
 	add xax, REG(rcx)
 	mov xdx, xax
 	sub xdx, xr9
@@ -974,7 +1021,7 @@ do_c_fallback:
 ;; FasterItype: imm16 @4, rs2 (base) @6, rs1 (dst) @7
 %macro LOAD 2   ; %1 = load instruction with xax as destination, %2 = NEXT
 	READ_ADDRESS 6
-	movzx edx, byte [rbx + 7]
+	movzx edx, byte [rbx + OFS + 7]
 	%1
 	mov REG(rdx), xax
 	%2
@@ -982,7 +1029,7 @@ do_c_fallback:
 ;; FasterItype: imm16 @4, rs2 (value) @6, rs1 (base) @7
 %macro STORE 2   ; %1 = store instruction, value in xcx, %2 = NEXT
 	WRITE_ADDRESS 7
-	movzx ecx, byte [rbx + 6]
+	movzx ecx, byte [rbx + OFS + 6]
 	mov xcx, REG(rcx)
 	%1
 	%2
@@ -992,9 +1039,10 @@ do_c_fallback:
 ;; Without NaN-boxing a single-precision result only writes the low half,
 ;; like fp64reg::set_float().
 %macro FP_ARITH 1   ; %1 = add, sub, mul, div
-	movzx eax, byte [rbx + 7]
-	movzx ecx, byte [rbx + 6]
-	movzx edi, byte [rbx + 5]
+	ENTRY_RDX
+	movzx eax, byte [rbx + OFS + 7]
+	movzx ecx, byte [rbx + OFS + 6]
+	movzx edi, byte [rbx + OFS + 5]
 	bt rdx, 32
 	jc %%double
 	vmovss xmm0, FREG(rax)
@@ -1012,6 +1060,14 @@ do_c_fallback:
 
 ;; The bodies of the handlers that can be the first half of a fused pair
 %macro BODY_addi 0
+%if OFS
+	;; The entry is not in a register: load the operands from it
+	movzx ecx, byte [rbx + OFS + 6]
+	movsx xax, word [rbx + OFS + 4]
+	movzx edx, byte [rbx + OFS + 7]
+	add xax, REG(rcx)
+	mov REG(rdx), xax
+%else
 	rorx rax, rdx, 32       ; ax = imm, bits 16..23 = rs2, 24..31 = rs1
 	movsx xdi, ax
 	shr eax, 16
@@ -1019,45 +1075,46 @@ do_c_fallback:
 	movzx eax, ah
 	add xdi, REG(rcx)
 	mov REG(rax), xdi
+%endif
 	NEXT_INSTR
 %endmacro
 %macro BODY_li 0
-	movzx ecx, byte [rbx + 4]
-	movsx xax, word [rbx + 6]
+	movzx ecx, byte [rbx + OFS + 4]
+	movsx xax, word [rbx + OFS + 6]
 	mov REG(rcx), xax
 	NEXT_INSTR
 %endmacro
 %macro BODY_mv 0
-	movzx ecx, byte [rbx + 4]
-	movzx eax, byte [rbx + 5]
+	movzx ecx, byte [rbx + OFS + 4]
+	movzx eax, byte [rbx + OFS + 5]
 	mov xcx, REG(rcx)
 	mov REG(rax), xcx
 	NEXT_INSTR
 %endmacro
 %macro BODY_slli 0
 	ITYPE_LOAD_SRC
-	movzx ecx, word [rbx + 4]
+	movzx ecx, word [rbx + OFS + 4]
 	shl xax, cl
 	mov REG(rdx), xax
 	NEXT_INSTR
 %endmacro
 %macro BODY_srli 0
 	ITYPE_LOAD_SRC
-	movzx ecx, word [rbx + 4]
+	movzx ecx, word [rbx + OFS + 4]
 	shr xax, cl
 	mov REG(rdx), xax
 	NEXT_INSTR
 %endmacro
 %macro BODY_srai 0
 	ITYPE_LOAD_SRC
-	movzx ecx, word [rbx + 4]
+	movzx ecx, word [rbx + OFS + 4]
 	sar xax, cl
 	mov REG(rdx), xax
 	NEXT_INSTR
 %endmacro
 %macro BODY_slti 0
 	ITYPE_LOAD_SRC
-	movsx xcx, word [rbx + 4]
+	movsx xcx, word [rbx + OFS + 4]
 	xor edi, edi
 	cmp xax, xcx
 	setl dil
@@ -1066,7 +1123,7 @@ do_c_fallback:
 %endmacro
 %macro BODY_sltiu 0
 	ITYPE_LOAD_SRC
-	movsx xcx, word [rbx + 4]
+	movsx xcx, word [rbx + OFS + 4]
 	xor edi, edi
 	cmp xax, xcx
 	setb dil
@@ -1075,21 +1132,21 @@ do_c_fallback:
 %endmacro
 %macro BODY_xori 0
 	ITYPE_LOAD_SRC
-	movsx xcx, word [rbx + 4]
+	movsx xcx, word [rbx + OFS + 4]
 	xor xax, xcx
 	mov REG(rdx), xax
 	NEXT_INSTR
 %endmacro
 %macro BODY_ori 0
 	ITYPE_LOAD_SRC
-	movsx xcx, word [rbx + 4]
+	movsx xcx, word [rbx + OFS + 4]
 	or xax, xcx
 	mov REG(rdx), xax
 	NEXT_INSTR
 %endmacro
 %macro BODY_andi 0
 	ITYPE_LOAD_SRC
-	movsx xcx, word [rbx + 4]
+	movsx xcx, word [rbx + OFS + 4]
 	and xax, xcx
 	mov REG(rdx), xax
 	NEXT_INSTR
@@ -1108,22 +1165,22 @@ do_c_fallback:
 %endmacro
 %macro BODY_bseti 0
 	ITYPE_LOAD_SRC
-	movzx ecx, word [rbx + 4]
+	movzx ecx, word [rbx + OFS + 4]
 	bts xax, xcx
 	mov REG(rdx), xax
 	NEXT_INSTR
 %endmacro
 %macro BODY_bexti 0
 	ITYPE_LOAD_SRC
-	movzx ecx, word [rbx + 4]
+	movzx ecx, word [rbx + OFS + 4]
 	shr xax, cl
 	and eax, 1
 	mov REG(rdx), xax
 	NEXT_INSTR
 %endmacro
 %macro BODY_lui 0
-	mov eax, dword [rbx + 4]
-	movzx edx, byte [rbx + 7]
+	mov eax, dword [rbx + OFS + 4]
+	movzx edx, byte [rbx + OFS + 7]
 	shl eax, 8
 %if XLEN == 64
 	movsxd rax, eax
@@ -1132,18 +1189,30 @@ do_c_fallback:
 	NEXT_INSTR
 %endmacro
 %macro BODY_auipc 0
-	mov eax, dword [rbx + 4]
-	movzx edx, byte [rbx + 7]
+	mov eax, dword [rbx + OFS + 4]
+	movzx edx, byte [rbx + OFS + 7]
 	shl eax, 8
 %if XLEN == 64
 	movsxd rax, eax
 %endif
 	RECONSTRUCT_PC rcx
+%if OFS
+	lea xax, [rax + rcx + (OFS >> PC2DEC)]
+%else
 	add xax, xcx
+%endif
 	mov REG(rdx), xax
 	NEXT_INSTR
 %endmacro
 %macro BODY_op_add 0
+%if OFS
+	movzx eax, byte [rbx + OFS + 7]
+	movzx ecx, byte [rbx + OFS + 6]
+	movzx edx, byte [rbx + OFS + 4]
+	mov xax, REG(rax)
+	add xax, REG(rcx)
+	mov REG(rdx), xax
+%else
 	rorx rax, rdx, 48       ; al = rs2, ah = rs1
 	shr rdx, 32             ; dx = rd
 	movzx ecx, al
@@ -1152,6 +1221,7 @@ do_c_fallback:
 	mov xax, REG(rax)
 	add xax, REG(rcx)
 	mov REG(rdx), xax
+%endif
 	NEXT_INSTR
 %endmacro
 %macro BODY_op_sub 0
@@ -1255,18 +1325,18 @@ do_c_fallback:
 	NEXT_INSTR
 %endmacro
 %macro BODY_addiw 0
-	movzx ecx, byte [rbx + 6]
-	movsx edi, word [rbx + 4]
-	movzx edx, byte [rbx + 7]
+	movzx ecx, byte [rbx + OFS + 6]
+	movsx edi, word [rbx + OFS + 4]
+	movzx edx, byte [rbx + OFS + 7]
 	add edi, REG32(rcx)
 	movsxd rdi, edi
 	mov REG(rdx), rdi
 	NEXT_INSTR
 %endmacro
 %macro BODY_slliw 0
-	movzx eax, byte [rbx + 6]
-	movzx ecx, word [rbx + 4]
-	movzx edx, byte [rbx + 7]
+	movzx eax, byte [rbx + OFS + 6]
+	movzx ecx, word [rbx + OFS + 4]
+	movzx edx, byte [rbx + OFS + 7]
 	mov eax, REG32(rax)
 	shl eax, cl
 	movsxd rax, eax
@@ -1274,9 +1344,9 @@ do_c_fallback:
 	NEXT_INSTR
 %endmacro
 %macro BODY_srliw 0
-	movzx eax, byte [rbx + 6]
-	movzx ecx, word [rbx + 4]
-	movzx edx, byte [rbx + 7]
+	movzx eax, byte [rbx + OFS + 6]
+	movzx ecx, word [rbx + OFS + 4]
+	movzx edx, byte [rbx + OFS + 7]
 	mov eax, REG32(rax)
 	shr eax, cl
 	movsxd rax, eax
@@ -1284,9 +1354,9 @@ do_c_fallback:
 	NEXT_INSTR
 %endmacro
 %macro BODY_sraiw 0
-	movzx eax, byte [rbx + 6]
-	movzx ecx, word [rbx + 4]
-	movzx edx, byte [rbx + 7]
+	movzx eax, byte [rbx + OFS + 6]
+	movzx ecx, word [rbx + OFS + 4]
+	movzx edx, byte [rbx + OFS + 7]
 	mov eax, REG32(rax)
 	sar eax, cl
 	movsxd rax, eax
@@ -1315,18 +1385,18 @@ do_c_fallback:
 	NEXT_INSTR
 %endmacro
 %macro BODY_op_add_uw 0
-	movzx eax, byte [rbx + 7]
-	movzx ecx, byte [rbx + 6]
-	movzx edx, word [rbx + 4]
+	movzx eax, byte [rbx + OFS + 7]
+	movzx ecx, byte [rbx + OFS + 6]
+	movzx edx, word [rbx + OFS + 4]
 	mov eax, REG32(rax)
 	add rax, REG(rcx)
 	mov REG(rdx), rax
 	NEXT_INSTR
 %endmacro
 %macro BODY_op_sh1add_uw 0
-	movzx eax, byte [rbx + 7]
-	movzx ecx, byte [rbx + 6]
-	movzx edx, word [rbx + 4]
+	movzx eax, byte [rbx + OFS + 7]
+	movzx ecx, byte [rbx + OFS + 6]
+	movzx edx, word [rbx + OFS + 4]
 	mov eax, REG32(rax)
 	mov rcx, REG(rcx)
 	lea rax, [rcx + rax * 2]
@@ -1334,9 +1404,9 @@ do_c_fallback:
 	NEXT_INSTR
 %endmacro
 %macro BODY_op_sh2add_uw 0
-	movzx eax, byte [rbx + 7]
-	movzx ecx, byte [rbx + 6]
-	movzx edx, word [rbx + 4]
+	movzx eax, byte [rbx + OFS + 7]
+	movzx ecx, byte [rbx + OFS + 6]
+	movzx edx, word [rbx + OFS + 4]
 	mov eax, REG32(rax)
 	mov rcx, REG(rcx)
 	lea rax, [rcx + rax * 4]
@@ -1382,28 +1452,28 @@ do_c_fallback:
 %endmacro
 %macro BODY_flw 0
 	READ_ADDRESS 6
-	movzx edx, byte [rbx + 7]
+	movzx edx, byte [rbx + OFS + 7]
 	mov eax, dword [RARENA + rax]
 	mov dword FREG(rdx), eax    ; no NaN-boxing (C++ maps FLW only without it)
 	NEXT_MEM_INSTR
 %endmacro
 %macro BODY_fld 0
 	READ_ADDRESS 6
-	movzx edx, byte [rbx + 7]
+	movzx edx, byte [rbx + OFS + 7]
 	mov rax, qword [RARENA + rax]
 	mov qword FREG(rdx), rax
 	NEXT_MEM_INSTR
 %endmacro
 %macro BODY_fsw 0
 	WRITE_ADDRESS 7
-	movzx ecx, byte [rbx + 6]
+	movzx ecx, byte [rbx + OFS + 6]
 	mov ecx, dword FREG(rcx)
 	mov dword [RARENA + rax], ecx
 	NEXT_MEM_INSTR
 %endmacro
 %macro BODY_fsd 0
 	WRITE_ADDRESS 7
-	movzx ecx, byte [rbx + 6]
+	movzx ecx, byte [rbx + OFS + 6]
 	mov rcx, qword FREG(rcx)
 	mov qword [RARENA + rax], rcx
 	NEXT_MEM_INSTR
@@ -1421,7 +1491,7 @@ do_c_fallback:
 	FP_ARITH div
 %endmacro
 %macro BODY_fmadd 0
-	mov eax, dword [rbx + 4]
+	mov eax, dword [rbx + OFS + 4]
 	test eax, 1 << 26           ; funct2 >= 2 (half, quad)
 	FALLBACK_IF jnz
 	mov ecx, eax
@@ -1431,7 +1501,7 @@ do_c_fallback:
 	shr edi, 20
 	and edi, 31
 	bt eax, 25
-	jc .double
+	jc %%double
 	vmovss xmm0, FREG(rcx)
 	vmovss xmm1, FREG(rdi)
 	mov ecx, eax
@@ -1442,7 +1512,7 @@ do_c_fallback:
 	vmovss FREG(rax), xmm0
 	NEXT_INSTR
 	align 64
-.double:
+%%double:
 	vmovsd xmm0, FREG(rcx)
 	vmovsd xmm1, FREG(rdi)
 	mov ecx, eax
@@ -1453,62 +1523,166 @@ do_c_fallback:
 	vmovsd FREG(rax), xmm0
 	NEXT_INSTR
 %endmacro
+%macro BODY_rori 0
+	ITYPE_LOAD_SRC
+	movzx ecx, word [rbx + OFS + 4]
+	ror xax, cl
+	mov REG(rdx), xax
+	NEXT_INSTR
+%endmacro
+%macro BODY_op_andn 0
+	OP_LOAD
+	andn xax, xcx, xax
+	mov REG(rdx), xax
+	NEXT_INSTR
+%endmacro
+%macro BODY_op_min 0
+	OP_LOAD
+	cmp xax, xcx
+	cmovg xax, xcx
+	mov REG(rdx), xax
+	NEXT_INSTR
+%endmacro
+%macro BODY_op_minu 0
+	OP_LOAD
+	cmp xax, xcx
+	cmova xax, xcx
+	mov REG(rdx), xax
+	NEXT_INSTR
+%endmacro
+%macro BODY_op_max 0
+	OP_LOAD
+	cmp xax, xcx
+	cmovl xax, xcx
+	mov REG(rdx), xax
+	NEXT_INSTR
+%endmacro
+%macro BODY_op_maxu 0
+	OP_LOAD
+	cmp xax, xcx
+	cmovb xax, xcx
+	mov REG(rdx), xax
+	NEXT_INSTR
+%endmacro
+%macro BODY_roriw 0
+	movzx eax, byte [rbx + OFS + 6]
+	movzx ecx, word [rbx + OFS + 4]
+	movzx edx, byte [rbx + OFS + 7]
+	mov eax, REG32(rax)
+	ror eax, cl
+	movsxd rax, eax
+	mov REG(rdx), rax
+	NEXT_INSTR
+%endmacro
+%macro BODY_op_sllw 0
+	OP_LOAD32
+	shl eax, cl
+	movsxd rax, eax
+	mov REG(rdx), rax
+	NEXT_INSTR
+%endmacro
+%macro BODY_op_srlw 0
+	OP_LOAD32
+	shr eax, cl
+	movsxd rax, eax
+	mov REG(rdx), rax
+	NEXT_INSTR
+%endmacro
+;; FasterFusedMultiply: rd @4 with flags (0x80 = double, 0x40 = FNMSUB),
+;; rs1 @5, rs2 @6, rs3 @7. FMSUB is rs1 * rs2 - rs3, and FNMSUB is
+;; -(rs1 * rs2) + rs3, which is what x86 calls FNMADD.
+%macro BODY_fmsub 0
+	movzx ecx, byte [rbx + OFS + 5]
+	movzx edi, byte [rbx + OFS + 6]
+	movzx edx, byte [rbx + OFS + 7]
+	movzx eax, byte [rbx + OFS + 4]
+	test al, al
+	jns %%single
+	vmovsd xmm0, FREG(rcx)
+	vmovsd xmm1, FREG(rdi)
+	test al, 0x40
+	jz %%fmsub_double
+	and eax, 31
+	vfnmadd213sd xmm0, xmm1, FREG(rdx)
+	vmovsd FREG(rax), xmm0
+	NEXT_INSTR
+%%fmsub_double:
+	and eax, 31
+	vfmsub213sd xmm0, xmm1, FREG(rdx)
+	vmovsd FREG(rax), xmm0
+	NEXT_INSTR
+	align 64
+%%single:
+	vmovss xmm0, FREG(rcx)
+	vmovss xmm1, FREG(rdi)
+	test al, 0x40
+	jz %%fmsub_single
+	and eax, 31
+	vfnmadd213ss xmm0, xmm1, FREG(rdx)
+	vmovss FREG(rax), xmm0
+	NEXT_INSTR
+%%fmsub_single:
+	and eax, 31
+	vfmsub213ss xmm0, xmm1, FREG(rdx)
+	vmovss FREG(rax), xmm0
+	NEXT_INSTR
+%endmacro
 %macro BODY_c_addi 0
-	movzx ecx, byte [rbx + 6]
-	movsx xax, word [rbx + 4]
-	movzx edx, byte [rbx + 7]
+	movzx ecx, byte [rbx + OFS + 6]
+	movsx xax, word [rbx + OFS + 4]
+	movzx edx, byte [rbx + OFS + 7]
 	add xax, REG(rcx)
 	mov REG(rdx), xax
 	NEXT_C_INSTR
 %endmacro
 %macro BODY_c_mv 0
-	movzx ecx, byte [rbx + 4]
-	movzx edx, byte [rbx + 5]
+	movzx ecx, byte [rbx + OFS + 4]
+	movzx edx, byte [rbx + OFS + 5]
 	mov xax, REG(rcx)
 	mov REG(rdx), xax
 	NEXT_C_INSTR
 %endmacro
 %macro BODY_c_slli 0
-	movzx edx, byte [rbx + 7]
-	movzx ecx, word [rbx + 4]
+	movzx edx, byte [rbx + OFS + 7]
+	movzx ecx, word [rbx + OFS + 4]
 	shl REG(rdx), cl
 	NEXT_C_INSTR
 %endmacro
 %macro BODY_c_srli 0
-	movzx edx, byte [rbx + 7]
-	movzx ecx, word [rbx + 4]
+	movzx edx, byte [rbx + OFS + 7]
+	movzx ecx, word [rbx + OFS + 4]
 	shr REG(rdx), cl
 	NEXT_C_INSTR
 %endmacro
 %macro BODY_c_andi 0
-	movzx edx, byte [rbx + 7]
-	movsx xax, word [rbx + 4]
+	movzx edx, byte [rbx + OFS + 7]
+	movsx xax, word [rbx + OFS + 4]
 	and REG(rdx), xax
 	NEXT_C_INSTR
 %endmacro
 %macro BODY_c_srai 0
-	movzx edx, byte [rbx + 7]
-	movzx ecx, word [rbx + 4]
+	movzx edx, byte [rbx + OFS + 7]
+	movzx ecx, word [rbx + OFS + 4]
 	sar REG(rdx), cl
 	NEXT_C_INSTR
 %endmacro
 %macro BODY_c_sub 0
-	movzx ecx, byte [rbx + 6]
-	movzx edx, byte [rbx + 7]
+	movzx ecx, byte [rbx + OFS + 6]
+	movzx edx, byte [rbx + OFS + 7]
 	mov xax, REG(rcx)
 	sub REG(rdx), xax
 	NEXT_C_INSTR
 %endmacro
 %macro BODY_c_and 0
-	movzx ecx, byte [rbx + 6]
-	movzx edx, byte [rbx + 7]
+	movzx ecx, byte [rbx + OFS + 6]
+	movzx edx, byte [rbx + OFS + 7]
 	mov xax, REG(rcx)
 	and REG(rdx), xax
 	NEXT_C_INSTR
 %endmacro
 %macro BODY_c_subw 0
-	movzx ecx, byte [rbx + 6]
-	movzx edx, byte [rbx + 7]
+	movzx ecx, byte [rbx + OFS + 6]
+	movzx edx, byte [rbx + OFS + 7]
 	mov eax, REG32(rdx)
 	sub eax, REG32(rcx)
 	movsxd rax, eax
@@ -1516,8 +1690,8 @@ do_c_fallback:
 	NEXT_C_INSTR
 %endmacro
 %macro BODY_c_addw 0
-	movzx ecx, byte [rbx + 6]
-	movzx edx, byte [rbx + 7]
+	movzx ecx, byte [rbx + OFS + 6]
+	movzx edx, byte [rbx + OFS + 7]
 	mov eax, REG32(rdx)
 	add eax, REG32(rcx)
 	movsxd rax, eax
@@ -1525,28 +1699,29 @@ do_c_fallback:
 	NEXT_C_INSTR
 %endmacro
 %macro BODY_c_add 0
-	movzx ecx, byte [rbx + 6]
-	movzx edx, byte [rbx + 7]
+	movzx ecx, byte [rbx + OFS + 6]
+	movzx edx, byte [rbx + OFS + 7]
 	mov xax, REG(rcx)
 	add REG(rdx), xax
 	NEXT_C_INSTR
 %endmacro
 %macro BODY_c_xor 0
-	movzx ecx, byte [rbx + 6]
-	movzx edx, byte [rbx + 7]
+	movzx ecx, byte [rbx + OFS + 6]
+	movzx edx, byte [rbx + OFS + 7]
 	mov xax, REG(rcx)
 	xor REG(rdx), xax
 	NEXT_C_INSTR
 %endmacro
 %macro BODY_c_or 0
-	movzx ecx, byte [rbx + 6]
-	movzx edx, byte [rbx + 7]
+	movzx ecx, byte [rbx + OFS + 6]
+	movzx edx, byte [rbx + OFS + 7]
 	mov xax, REG(rcx)
 	or REG(rdx), xax
 	NEXT_C_INSTR
 %endmacro
 %macro BODY_c_lui 0
-	movzx ecx, byte [rbx + 7]
+	ENTRY_RDX
+	movzx ecx, byte [rbx + OFS + 7]
 	shr rdx, 32
 	shl edx, 8
 %if XLEN == 64
@@ -1557,28 +1732,28 @@ do_c_fallback:
 %endmacro
 %macro BODY_c_fld 0
 	READ_ADDRESS 6
-	movzx edx, byte [rbx + 7]
+	movzx edx, byte [rbx + OFS + 7]
 	mov rax, qword [RARENA + rax]
 	mov qword FREG(rdx), rax
 	NEXT_MEM_C_INSTR
 %endmacro
 %macro BODY_c_fsd 0
 	WRITE_ADDRESS 7
-	movzx ecx, byte [rbx + 6]
+	movzx ecx, byte [rbx + OFS + 6]
 	mov rcx, qword FREG(rcx)
 	mov qword [RARENA + rax], rcx
 	NEXT_MEM_C_INSTR
 %endmacro
 %macro BODY_c_flw 0
 	READ_ADDRESS 6
-	movzx edx, byte [rbx + 7]
+	movzx edx, byte [rbx + OFS + 7]
 	mov eax, dword [RARENA + rax]
 	mov dword FREG(rdx), eax
 	NEXT_MEM_C_INSTR
 %endmacro
 %macro BODY_c_fsw 0
 	WRITE_ADDRESS 7
-	movzx ecx, byte [rbx + 6]
+	movzx ecx, byte [rbx + OFS + 6]
 	mov ecx, dword FREG(rcx)
 	mov dword [RARENA + rax], ecx
 	NEXT_MEM_C_INSTR
@@ -1600,6 +1775,47 @@ do_c_fallback:
 	STORE {mov qword [RARENA + rax], rcx}, NEXT_MEM_C_INSTR
 %endmacro
 
+%macro BODY_beq 0
+	BRANCH_BACKWARD jne
+%endmacro
+%macro BODY_bne 0
+	BRANCH_BACKWARD je
+%endmacro
+%macro BODY_beq_fw 0
+	BRANCH je, 0
+%endmacro
+%macro BODY_bne_fw 0
+	BRANCH jne, 0
+%endmacro
+%macro BODY_blt 0
+	BRANCH jl, 1
+%endmacro
+%macro BODY_bge 0
+	BRANCH jge, 1
+%endmacro
+%macro BODY_bltu 0
+	BRANCH jb, 1
+%endmacro
+%macro BODY_bgeu 0
+	BRANCH jae, 1
+%endmacro
+%macro BODY_c_bnez 0
+	movzx eax, byte [rbx + 7]
+	cmp REG(rax), 0
+	jne %%taken
+	NOT_TAKEN NEXT_BLOCK_C_INSTR
+%%taken:
+	TAKE_BRANCH 1
+%endmacro
+%macro BODY_c_beqz 0
+	movzx eax, byte [rbx + 7]
+	cmp REG(rax), 0
+	je %%taken
+	NOT_TAKEN NEXT_BLOCK_C_INSTR
+%%taken:
+	TAKE_BRANCH 1
+%endmacro
+
 ;; Fused pairs (fused_pairs.inc, shared with C++). The decoder gives an entry
 ;; the bytecode of a pair when it is the first half and the next instruction,
 ;; in the same block, is the second half. The handler for the pair is the body
@@ -1615,14 +1831,52 @@ do_c_fallback:
 %ifdef CLASS_%2
 	%xdefine CLASS_f_%1 CLASS_%2
 %endif
+%ifdef NO_MERGE_%3
+	%define %%merge 0
+%elifdef NO_MERGE_FIRST_%2
+	%define %%merge 0
+%else
+	%define %%merge 1
+	;; The next instruction follows the second one
+	%ifdef CLASS_%3
+	%xdefine CLASS_f_%1 CLASS_%3
+	%else
+	%xdefine CLASS_f_%1 CLASS_DEFAULT
+	%endif
+%endif
 %ifdef C_FALLBACK_%2
 C_HANDLER f_%1
 %else
 HANDLER f_%1
 %endif
+%if %%merge
+	%ifdef C_FALLBACK_%3
+	%define FALLBACK2_TARGET do_c_fallback
+	%else
+	%define FALLBACK2_TARGET do_fallback
+	%endif
+	%define MERGED
+	%define MERGE_FIRST
+	BODY_%2
+	%undef MERGE_FIRST
+	%ifdef LEN2_%2
+	%define OFS I2
+	%else
+	%define OFS I4
+	%endif
+	%ifdef ADVANCE_%3
+	;; Branches are relative to the decoder pointer
+	add rbx, OFS
+	%define OFS 0
+	%endif
+	BODY_%3
+	%define OFS 0
+	%undef MERGED
+%else
 	%xdefine FUSE_TO %3
 	BODY_%2
 	%undef FUSE_TO
+%endif
 %endmacro
 ;; The groups in fused_pairs.inc
 %macro FUSED_COMMON 3
@@ -1649,6 +1903,62 @@ HANDLER f_%1
 %endif
 %endmacro
 %define FUSED_PAIR(name, a, b, A, B, G) FUSED_ %+ G name, a, b
+
+;; Second halves that need the decoder pointer at their own entry (branches),
+;; and those that are not merged (jumps and calls)
+%define ADVANCE_beq
+%define ADVANCE_bne
+%define ADVANCE_beq_fw
+%define ADVANCE_bne_fw
+%define ADVANCE_blt
+%define ADVANCE_bge
+%define ADVANCE_bltu
+%define ADVANCE_bgeu
+%define NO_MERGE_jal
+%define NO_MERGE_fast_jal
+%define NO_MERGE_fast_call
+%define NO_MERGE_jalr
+%define ADVANCE_c_bnez
+%define ADVANCE_c_beqz
+%define NO_MERGE_c_jmp
+%define NO_MERGE_c_jr
+%define NO_MERGE_c_jalr
+%define NO_MERGE_syscall
+%define NO_MERGE_function
+;; First halves with more than one exit
+%define NO_MERGE_FIRST_fadd
+%define NO_MERGE_FIRST_fsub
+%define NO_MERGE_FIRST_fmul
+%define NO_MERGE_FIRST_fdiv
+%define NO_MERGE_FIRST_fmadd
+%define NO_MERGE_FIRST_fmsub
+%define NO_MERGE_FIRST_op_div
+%define NO_MERGE_FIRST_op_divu
+%define NO_MERGE_FIRST_op_rem
+%define NO_MERGE_FIRST_op_remu
+;; First halves that are 2 bytes long
+%define LEN2_c_add
+%define LEN2_c_addi
+%define LEN2_c_addw
+%define LEN2_c_and
+%define LEN2_c_andi
+%define LEN2_c_fld
+%define LEN2_c_flw
+%define LEN2_c_fsd
+%define LEN2_c_fsw
+%define LEN2_c_ldd
+%define LEN2_c_ldw
+%define LEN2_c_lui
+%define LEN2_c_mv
+%define LEN2_c_or
+%define LEN2_c_slli
+%define LEN2_c_srai
+%define LEN2_c_srli
+%define LEN2_c_std
+%define LEN2_c_stw
+%define LEN2_c_sub
+%define LEN2_c_subw
+%define LEN2_c_xor
 ;; Handlers that continue at pc+2 after a fallback (C_HANDLER)
 %define C_FALLBACK_c_fld
 %define C_FALLBACK_c_fsd
@@ -1780,6 +2090,20 @@ HANDLER op_sh2add
 HANDLER op_sh3add
 	BODY_op_sh3add
 
+;; Zbb
+HANDLER rori
+	BODY_rori
+HANDLER op_andn
+	BODY_op_andn
+HANDLER op_min
+	BODY_op_min
+HANDLER op_minu
+	BODY_op_minu
+HANDLER op_max
+	BODY_op_max
+HANDLER op_maxu
+	BODY_op_maxu
+
 %if XLEN == 64
 ;; -== RV64 32-bit operations, sign-extended to 64 bits ==-
 
@@ -1813,6 +2137,13 @@ HANDLER op_sh1add_uw
 
 HANDLER op_sh2add_uw
 	BODY_op_sh2add_uw
+
+HANDLER roriw
+	BODY_roriw
+HANDLER op_sllw
+	BODY_op_sllw
+HANDLER op_srlw
+	BODY_op_srlw
 %endif ; XLEN == 64
 
 ;; -== Calls into C++ ==-
@@ -1848,21 +2179,21 @@ HANDLER step
 ;; Backward branches are mostly taken (loops): the taken path falls through
 
 HANDLER beq
-	BRANCH_BACKWARD jne
+	BODY_beq
 HANDLER bne
-	BRANCH_BACKWARD je
+	BODY_bne
 HANDLER beq_fw
-	BRANCH je, 0
+	BODY_beq_fw
 HANDLER bne_fw
-	BRANCH jne, 0
+	BODY_bne_fw
 HANDLER blt
-	BRANCH jl, 1
+	BODY_blt
 HANDLER bge
-	BRANCH jge, 1
+	BODY_bge
 HANDLER bltu
-	BRANCH jb, 1
+	BODY_bltu
 HANDLER bgeu
-	BRANCH jae, 1
+	BODY_bgeu
 
 ;; -== Jumps ==-
 
@@ -1974,6 +2305,10 @@ HANDLER fdiv
 HANDLER fmadd
 	BODY_fmadd
 
+;; FMSUB and FNMSUB
+HANDLER fmsub
+	BODY_fmsub
+
 %if COMPRESSED
 ;; -== Compressed bytecodes, one decoder entry each ==-
 
@@ -2022,20 +2357,10 @@ HANDLER c_or
 ;; Taken compressed branches check the counter in either direction, like
 ;; PERFORM_BRANCH in cpu_dispatch.cpp
 HANDLER c_bnez
-	movzx eax, byte [rbx + 7]
-	cmp REG(rax), 0
-	jne .taken
-	NOT_TAKEN NEXT_BLOCK_C_INSTR
-.taken:
-	TAKE_BRANCH 1
+	BODY_c_bnez
 
 HANDLER c_beqz
-	movzx eax, byte [rbx + 7]
-	cmp REG(rax), 0
-	je .taken
-	NOT_TAKEN NEXT_BLOCK_C_INSTR
-.taken:
-	TAKE_BRANCH 1
+	BODY_c_beqz
 
 HANDLER c_jmp
 	TAKE_BRANCH 1
@@ -2122,11 +2447,6 @@ C_HANDLER c_std
 ;; (value speculation by way of the indirect branch predictor). The table covers
 ;; every non-positive 16-bit offset, so no range check is needed; offsets beyond
 ;; the stubs go to a generic stub.
-%if COMPRESSED
-%define STUB_GRAN 2
-%else
-%define STUB_GRAN 4
-%endif
 %define NSTUBS 256
 %assign COLOR 0
 %if COUNTING

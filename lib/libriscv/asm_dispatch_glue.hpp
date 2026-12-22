@@ -74,7 +74,7 @@ template <int W> static constexpr ptrdiff_t ASM_FPOFF = (W == 4) ? 136 : 272;
 template <int W>
 static void asm_refresh_arena(Memory<W>& mem, AsmDispatchContext* ctx)
 {
-	if (mem.uses_flat_memory_arena()) {
+	if (LIKELY(mem.uses_flat_memory_arena())) {
 		ctx->arena = mem.memory_arena_ptr();
 		ctx->read_boundary  = mem.memory_arena_read_boundary();
 		ctx->rodata_end     = mem.initial_rodata_end();
@@ -124,7 +124,7 @@ RISCV_NOINLINE static bintr_block_returns<W> asm_translator_chain(CPU<W>& cpu,
 
 // Executes the current decoder entry in C++ on behalf of the dispatch.
 template <int W, bool Counting>
-static uint32_t asm_call(AsmDispatchContext* ctx, DecoderData<W>* entry, uint32_t kind) noexcept
+static RISCV_ALWAYS_INLINE inline uint32_t asm_call(AsmDispatchContext* ctx, DecoderData<W>* entry, uint32_t kind) noexcept
 {
 	using address_t = address_type<W>;
 	auto& cpu = *static_cast<CPU<W>*>(ctx->cpu);

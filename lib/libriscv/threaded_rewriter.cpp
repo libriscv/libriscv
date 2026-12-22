@@ -57,7 +57,8 @@ namespace riscv
 #ifdef RISCV_64I
 			case RV64I_BC_SLLIW:
 			case RV64I_BC_SRLIW:
-			case RV64I_BC_SRAIW: {
+			case RV64I_BC_SRAIW:
+			case RV64I_BC_RORIW: {
 				if (W == 4)
 					return RV32I_BC_INVALID;
 
@@ -74,7 +75,8 @@ namespace riscv
 			case RV32I_BC_SRLI:
 			case RV32I_BC_SRAI:
 			case RV32I_BC_BSETI:
-			case RV32I_BC_BEXTI: {
+			case RV32I_BC_BEXTI:
+			case RV32I_BC_RORI: {
 				FasterItype rewritten;
 				rewritten.rs1 = original.Itype.rd;
 				rewritten.rs2 = original.Itype.rs1;
@@ -151,6 +153,8 @@ namespace riscv
 			case RV64I_BC_OP_ADD_UW:
 			case RV64I_BC_OP_SH1ADD_UW:
 			case RV64I_BC_OP_SH2ADD_UW:
+			case RV64I_BC_OP_SLLW:
+			case RV64I_BC_OP_SRLW:
 				if (W == 4)
 					return RV32I_BC_INVALID;
 				[[fallthrough]];
@@ -173,7 +177,12 @@ namespace riscv
 			case RV32I_BC_OP_ZEXT_H:
 			case RV32I_BC_OP_SH1ADD:
 			case RV32I_BC_OP_SH2ADD:
-			case RV32I_BC_OP_SH3ADD: {
+			case RV32I_BC_OP_SH3ADD:
+			case RV32I_BC_OP_ANDN:
+			case RV32I_BC_OP_MIN:
+			case RV32I_BC_OP_MINU:
+			case RV32I_BC_OP_MAX:
+			case RV32I_BC_OP_MAXU: {
 				if (original.Rtype.rd == 0) {
 					// Writing to register zero is a no-op, so we can rewrite
 					// it to LI x0, 0, which is effectively a no-op.
@@ -317,6 +326,22 @@ namespace riscv
 			}
 			case RV32F_BC_FMADD: {
 				// It's unclear how to optimize this instruction
+				return bytecode;
+			}
+			case RV32F_BC_FMSUB: {
+				const rv32f_instruction fi{instr};
+
+				FasterFusedMultiply rewritten;
+				rewritten.rd_flags = fi.R4type.rd;
+				if (fi.R4type.funct2 == 0x1)
+					rewritten.rd_flags |= FasterFusedMultiply::DOUBLE;
+				if (original.opcode() == RV32F_FNMSUB)
+					rewritten.rd_flags |= FasterFusedMultiply::NEGATE_PRODUCT;
+				rewritten.rs1 = fi.R4type.rs1;
+				rewritten.rs2 = fi.R4type.rs2;
+				rewritten.rs3 = fi.R4type.rs3;
+
+				instr.whole = rewritten.whole;
 				return bytecode;
 			}
 			/** Vector instructions execute through the general

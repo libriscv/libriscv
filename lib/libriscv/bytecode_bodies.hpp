@@ -598,6 +598,119 @@ void bytecode_body(BcTag<RV32I_BC_BEXTI>, CPU<W>& cpu, DecoderData<W>& decoder, 
 	NEXT_INSTR();
 }
 template <int W> static inline RISCV_ALWAYS_INLINE
+void bytecode_body(BcTag<RV32I_BC_RORI>, CPU<W>& cpu, DecoderData<W>& decoder, [[maybe_unused]] address_type<W> pc)
+{
+	BYTECODE_BODY_PROLOGUE();
+	VIEW_INSTR_AS(fi, FasterItype);
+	// RORI: Rotate right. The complementary count is masked, as a
+	// zero rotate would otherwise shift by the full width
+	const addr_t src = REG(fi.get_rs2());
+	const unsigned shift = fi.unsigned_imm();
+	REG(fi.get_rs1()) = (src >> shift) | (src << ((XLEN - shift) & (XLEN-1)));
+	NEXT_INSTR();
+}
+template <int W> static inline RISCV_ALWAYS_INLINE
+void bytecode_body(BcTag<RV32I_BC_OP_ANDN>, CPU<W>& cpu, DecoderData<W>& decoder, [[maybe_unused]] address_type<W> pc)
+{
+	BYTECODE_BODY_PROLOGUE();
+	OP_INSTR();
+	dst = src1 & ~src2;
+	NEXT_INSTR();
+}
+template <int W> static inline RISCV_ALWAYS_INLINE
+void bytecode_body(BcTag<RV32I_BC_OP_MIN>, CPU<W>& cpu, DecoderData<W>& decoder, [[maybe_unused]] address_type<W> pc)
+{
+	BYTECODE_BODY_PROLOGUE();
+	OP_INSTR();
+	dst = (saddr_t(src1) < saddr_t(src2)) ? src1 : src2;
+	NEXT_INSTR();
+}
+template <int W> static inline RISCV_ALWAYS_INLINE
+void bytecode_body(BcTag<RV32I_BC_OP_MINU>, CPU<W>& cpu, DecoderData<W>& decoder, [[maybe_unused]] address_type<W> pc)
+{
+	BYTECODE_BODY_PROLOGUE();
+	OP_INSTR();
+	dst = (addr_t(src1) < addr_t(src2)) ? src1 : src2;
+	NEXT_INSTR();
+}
+template <int W> static inline RISCV_ALWAYS_INLINE
+void bytecode_body(BcTag<RV32I_BC_OP_MAX>, CPU<W>& cpu, DecoderData<W>& decoder, [[maybe_unused]] address_type<W> pc)
+{
+	BYTECODE_BODY_PROLOGUE();
+	OP_INSTR();
+	dst = (saddr_t(src1) > saddr_t(src2)) ? src1 : src2;
+	NEXT_INSTR();
+}
+template <int W> static inline RISCV_ALWAYS_INLINE
+void bytecode_body(BcTag<RV32I_BC_OP_MAXU>, CPU<W>& cpu, DecoderData<W>& decoder, [[maybe_unused]] address_type<W> pc)
+{
+	BYTECODE_BODY_PROLOGUE();
+	OP_INSTR();
+	dst = (addr_t(src1) > addr_t(src2)) ? src1 : src2;
+	NEXT_INSTR();
+}
+#ifdef RISCV_64I
+template <int W> static inline RISCV_ALWAYS_INLINE
+void bytecode_body(BcTag<RV64I_BC_RORIW>, CPU<W>& cpu, DecoderData<W>& decoder, [[maybe_unused]] address_type<W> pc)
+{
+	BYTECODE_BODY_PROLOGUE();
+	if constexpr (W >= 8) {
+		VIEW_INSTR_AS(fi, FasterItype);
+		const uint32_t src = REG(fi.get_rs2());
+		const unsigned shift = fi.unsigned_imm();
+		REG(fi.get_rs1()) = (int32_t)
+			((src >> shift) | (src << ((32 - shift) & 31)));
+		NEXT_INSTR();
+	}
+	else UNUSED_FUNCTION();
+}
+template <int W> static inline RISCV_ALWAYS_INLINE
+void bytecode_body(BcTag<RV64I_BC_OP_SLLW>, CPU<W>& cpu, DecoderData<W>& decoder, [[maybe_unused]] address_type<W> pc)
+{
+	BYTECODE_BODY_PROLOGUE();
+	if constexpr (W >= 8) {
+		OP_INSTR();
+		dst = int32_t(uint32_t(src1) << (src2 & 31));
+		NEXT_INSTR();
+	}
+	else UNUSED_FUNCTION();
+}
+template <int W> static inline RISCV_ALWAYS_INLINE
+void bytecode_body(BcTag<RV64I_BC_OP_SRLW>, CPU<W>& cpu, DecoderData<W>& decoder, [[maybe_unused]] address_type<W> pc)
+{
+	BYTECODE_BODY_PROLOGUE();
+	if constexpr (W >= 8) {
+		OP_INSTR();
+		dst = int32_t(uint32_t(src1) >> (src2 & 31));
+		NEXT_INSTR();
+	}
+	else UNUSED_FUNCTION();
+}
+#endif // RISCV_64I
+template <int W> static inline RISCV_ALWAYS_INLINE
+void bytecode_body(BcTag<RV32F_BC_FMSUB>, CPU<W>& cpu, DecoderData<W>& decoder, [[maybe_unused]] address_type<W> pc)
+{
+	BYTECODE_BODY_PROLOGUE();
+	// Only without FCSR emulation and NaN-boxing (see computed_index_for)
+	VIEW_INSTR_AS(fi, FasterFusedMultiply);
+	auto& dst = REGISTERS().getfl(fi.get_rd());
+	const auto& rs1 = REGISTERS().getfl(fi.rs1);
+	const auto& rs2 = REGISTERS().getfl(fi.rs2);
+	const auto& rs3 = REGISTERS().getfl(fi.rs3);
+	if (fi.is_double()) {
+		if (fi.negate_product())
+			dst.f64 = std::fma(-rs1.f64, rs2.f64, rs3.f64);
+		else
+			dst.f64 = std::fma(rs1.f64, rs2.f64, -rs3.f64);
+	} else {
+		if (fi.negate_product())
+			dst.set_float(std::fma(-rs1.f32[0], rs2.f32[0], rs3.f32[0]));
+		else
+			dst.set_float(std::fma(rs1.f32[0], rs2.f32[0], -rs3.f32[0]));
+	}
+	NEXT_INSTR();
+}
+template <int W> static inline RISCV_ALWAYS_INLINE
 void bytecode_body(BcTag<RV32F_BC_FSW>, CPU<W>& cpu, DecoderData<W>& decoder, [[maybe_unused]] address_type<W> pc)
 {
 	BYTECODE_BODY_PROLOGUE();

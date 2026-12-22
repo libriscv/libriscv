@@ -372,6 +372,8 @@ size_t CPU<W>::computed_index_for(rv32i_instruction instr) noexcept
 					return RV32I_BC_SRAI;
 				else if (instr.Itype.high_bits() == 0x480 && (W != 4 || (instr.Itype.imm & 0x20) == 0)) // BEXTI
 					return RV32I_BC_BEXTI;
+				else if (extended_bytecodes && instr.Itype.is_rori() && (W != 4 || (instr.Itype.imm & 0x20) == 0))
+					return RV32I_BC_RORI;
 				else
 					return RV32I_BC_FUNCTION;
 			case 0x6:
@@ -424,17 +426,22 @@ size_t CPU<W>::computed_index_for(rv32i_instruction instr) noexcept
 				return RV32I_BC_OP_SH3ADD;
 			case 0x205:
 				return RV32I_BC_OP_SRA;
+			case 0x54: // MIN
+				return extended_bytecodes ? RV32I_BC_OP_MIN : RV32I_BC_FUNCTION;
+			case 0x55: // MINU
+				return extended_bytecodes ? RV32I_BC_OP_MINU : RV32I_BC_FUNCTION;
+			case 0x56: // MAX
+				return extended_bytecodes ? RV32I_BC_OP_MAX : RV32I_BC_FUNCTION;
+			case 0x57: // MAXU
+				return extended_bytecodes ? RV32I_BC_OP_MAXU : RV32I_BC_FUNCTION;
+			case 0x207: // ANDN
+				return extended_bytecodes ? RV32I_BC_OP_ANDN : RV32I_BC_FUNCTION;
 			case 0x141: // BSET
 			case 0x142: // BCLR
 			case 0x143: // BINV
 			case 0x204: // XNOR
 			case 0x206: // ORN
-			case 0x207: // ANDN
 			case 0x245: // BEXT
-			case 0x54: // MIN
-			case 0x55: // MINU
-			case 0x56: // MAX
-			case 0x57: // MAXU
 			case 0x301: // ROL
 			case 0x305: // ROR
 			default:
@@ -449,6 +456,10 @@ size_t CPU<W>::computed_index_for(rv32i_instruction instr) noexcept
 			{
 			case 0x0: // ADD.W
 				return RV64I_BC_OP_ADDW;
+			case 0x1: // SLL.W
+				return extended_bytecodes ? RV64I_BC_OP_SLLW : RV32I_BC_FUNCTION;
+			case 0x5: // SRL.W
+				return extended_bytecodes ? RV64I_BC_OP_SRLW : RV32I_BC_FUNCTION;
 			case 0x200: // SUB.W
 				return RV64I_BC_OP_SUBW;
 			case 0x10: // MUL.W
@@ -485,6 +496,9 @@ size_t CPU<W>::computed_index_for(rv32i_instruction instr) noexcept
 				}
 				if (instr.Itype.high_bits() == 0x400 && (instr.Itype.imm & 0x20) == 0) {
 					return RV64I_BC_SRAIW;
+				}
+				if (extended_bytecodes && instr.Itype.high_bits() == 0x600 && (instr.Itype.imm & 0x20) == 0) {
+					return RV64I_BC_RORIW;
 				}
 				return RV32I_BC_FUNCTION;
 			}
@@ -529,8 +543,13 @@ size_t CPU<W>::computed_index_for(rv32i_instruction instr) noexcept
 		case RV32F_FMADD:
 			return RV32F_BC_FMADD;
 		case RV32F_FMSUB:
-		case RV32F_FNMADD:
 		case RV32F_FNMSUB:
+			// FCSR emulation and NaN-boxing need the instruction handlers
+			if (extended_bytecodes && !fcsr_emulation && !nanboxing
+				&& rv32f_instruction{instr}.R4type.funct2 < 2)
+				return RV32F_BC_FMSUB;
+			return RV32I_BC_FUNCTION;
+		case RV32F_FNMADD:
 			return RV32I_BC_FUNCTION;
 		case RV32F_FPFUNC:
 			if (rv32f_instruction{instr}.R4type.funct2 >= 2)

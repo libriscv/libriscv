@@ -11,7 +11,16 @@
 
 // Handlers in dispatch_rv.nasm. Each handler symbol is an array with the
 // address of every copy (see handler replication in the assembly).
+#if defined(__x86_64__) || defined(_M_X64)
+#define ASMDISPATCH_EXT_HANDLERS(X) \
+	X(rori) X(op_andn) X(op_min) X(op_minu) X(op_max) X(op_maxu) X(fmsub)
+#define ASMDISPATCH_RV64_EXT_HANDLERS(X) X(roriw) X(op_sllw) X(op_srlw)
+#else
+#define ASMDISPATCH_EXT_HANDLERS(X) /* */
+#define ASMDISPATCH_RV64_EXT_HANDLERS(X) /* */
+#endif
 #define ASMDISPATCH_HANDLERS(X) \
+	ASMDISPATCH_EXT_HANDLERS(X) \
 	X(fallback) X(stop) \
 	X(addi) X(li) X(mv) X(slli) X(srli) X(srai) X(slti) X(sltiu) \
 	X(xori) X(ori) X(andi) X(sext_b) X(sext_h) X(bseti) X(bexti) \
@@ -27,6 +36,7 @@
 	X(ldw) X(ldh) X(ldhu) X(ldb) X(ldbu) X(stw) X(sth) X(stb) \
 	X(flw) X(fld) X(fsw) X(fsd) X(fadd) X(fsub) X(fmul) X(fdiv) X(fmadd)
 #define ASMDISPATCH_RV64_HANDLERS(X) \
+	ASMDISPATCH_RV64_EXT_HANDLERS(X) \
 	X(addiw) X(slliw) X(srliw) X(sraiw) \
 	X(op_addw) X(op_subw) X(op_mulw) X(op_add_uw) X(op_sh1add_uw) X(op_sh2add_uw) \
 	X(ldwu) X(ldd) X(std)
@@ -242,8 +252,22 @@ static bool arm32_has_vfpv4() {
 #define ASMDISPATCH_FILL_RV64_HOST(P) \
 	if (arm32_has_idiv()) { H(RV32I_BC_FUNCTION, P##function_idiv) }
 #else
+#if defined(__x86_64__) || defined(_M_X64)
+#define ASMDISPATCH_FILL_HOST(P) \
+	H(RV32I_BC_RORI, P##rori)       H(RV32I_BC_OP_ANDN, P##op_andn) \
+	H(RV32I_BC_OP_MIN, P##op_min)   H(RV32I_BC_OP_MINU, P##op_minu) \
+	H(RV32I_BC_OP_MAX, P##op_max)   H(RV32I_BC_OP_MAXU, P##op_maxu) \
+	H(RV32F_BC_FMSUB, P##fmsub)
+#else
 #define ASMDISPATCH_FILL_HOST(P) /* */
+#endif
+#if defined(__x86_64__) || defined(_M_X64)
+#define ASMDISPATCH_FILL_RV64_HOST(P) \
+	H(RV64I_BC_RORIW, P##roriw) \
+	H(RV64I_BC_OP_SLLW, P##op_sllw) H(RV64I_BC_OP_SRLW, P##op_srlw)
+#else
 #define ASMDISPATCH_FILL_RV64_HOST(P) /* */
+#endif
 #endif
 
 #ifdef RISCV_BINARY_TRANSLATION
@@ -353,6 +377,11 @@ struct AsmDispatch<W, COUNTING> { \
 extern "C" uint32_t P##call(AsmDispatchContext* ctx, DecoderData<W>* entry, uint32_t kind) noexcept \
 { \
 	return asm_call<W, COUNTING>(ctx, entry, kind); \
+} \
+/* RV32I_BC_FUNCTION on its own, without the switch on the kind */ \
+extern "C" uint32_t P##call_function(AsmDispatchContext* ctx, DecoderData<W>* entry) noexcept \
+{ \
+	return asm_call<W, COUNTING>(ctx, entry, ASM_KIND_FUNCTION); \
 }
 
 #ifdef RISCV_32I
@@ -368,8 +397,8 @@ ASMDISPATCH_DEFINE(8, true, rv64asmc_, ASMDISPATCH_FILL_RV64(rv64asmc_))
 static bool asm_dispatch_supported()
 {
 #if defined(__x86_64__) || defined(_M_X64)
-	// The AMD64 assembly uses BMI2, AVX and FMA3
-	static const bool supported = __builtin_cpu_supports("bmi2")
+	// The AMD64 assembly uses BMI1, BMI2, AVX and FMA3
+	static const bool supported = __builtin_cpu_supports("bmi") && __builtin_cpu_supports("bmi2")
 		&& __builtin_cpu_supports("avx") && __builtin_cpu_supports("fma");
 	return supported;
 #elif defined(__arm__)

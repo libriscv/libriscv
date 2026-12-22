@@ -68,6 +68,12 @@ static constexpr void *computed_opcode[] = {
 	[RV32I_BC_SEXT_H] = &&rv32i_sext_h,
 	[RV32I_BC_BSETI] = &&rv32i_bseti,
 	[RV32I_BC_BEXTI] = &&rv32i_bexti,
+	[RV32I_BC_RORI] = &&rv32i_rori,
+	[RV32I_BC_OP_ANDN] = &&rv32i_op_andn,
+	[RV32I_BC_OP_MIN] = &&rv32i_op_min,
+	[RV32I_BC_OP_MINU] = &&rv32i_op_minu,
+	[RV32I_BC_OP_MAX] = &&rv32i_op_max,
+	[RV32I_BC_OP_MAXU] = &&rv32i_op_maxu,
 
 #ifdef RISCV_64I
 	[RV64I_BC_ADDIW] = &&rv64i_addiw,
@@ -80,6 +86,9 @@ static constexpr void *computed_opcode[] = {
 	[RV64I_BC_OP_ADD_UW] = &&rv64i_op_add_uw,
 	[RV64I_BC_OP_SH1ADD_UW] = &&rv64i_op_sh1add_uw,
 	[RV64I_BC_OP_SH2ADD_UW] = &&rv64i_op_sh2add_uw,
+	[RV64I_BC_RORIW] = &&rv64i_roriw,
+	[RV64I_BC_OP_SLLW] = &&rv64i_op_sllw,
+	[RV64I_BC_OP_SRLW] = &&rv64i_op_srlw,
 #endif // RISCV_64I
 
 #ifdef RISCV_EXT_COMPRESSED
@@ -128,6 +137,7 @@ static constexpr void *computed_opcode[] = {
 	[RV32F_BC_FMUL] = &&rv32f_fmul,
 	[RV32F_BC_FDIV] = &&rv32f_fdiv,
 	[RV32F_BC_FMADD] = &&rv32f_fmadd,
+	[RV32F_BC_FMSUB] = &&rv32f_fmsub,
 	[RV32I_BC_FUNCTION]  = &&execute_decoded_function,
 	[RV32I_BC_FUNCBLOCK] = &&execute_function_block,
 #ifdef RISCV_BINARY_TRANSLATION

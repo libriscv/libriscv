@@ -95,6 +95,12 @@ namespace riscv
 		RV32I_BC_SEXT_H,
 		RV32I_BC_BSETI,
 		RV32I_BC_BEXTI,
+		RV32I_BC_RORI,
+		RV32I_BC_OP_ANDN,
+		RV32I_BC_OP_MIN,
+		RV32I_BC_OP_MINU,
+		RV32I_BC_OP_MAX,
+		RV32I_BC_OP_MAXU,
 
 #ifdef RISCV_64I
 		RV64I_BC_ADDIW,
@@ -107,6 +113,9 @@ namespace riscv
 		RV64I_BC_OP_ADD_UW,
 		RV64I_BC_OP_SH1ADD_UW,
 		RV64I_BC_OP_SH2ADD_UW,
+		RV64I_BC_RORIW,
+		RV64I_BC_OP_SLLW,
+		RV64I_BC_OP_SRLW,
 #endif
 
 #ifdef RISCV_EXT_COMPRESSED
@@ -155,6 +164,7 @@ namespace riscv
 		RV32F_BC_FMUL,
 		RV32F_BC_FDIV,
 		RV32F_BC_FMADD,
+		RV32F_BC_FMSUB, // FMSUB and FNMSUB
 		RV32I_BC_FUNCTION,
 		RV32I_BC_FUNCBLOCK,
 #ifdef RISCV_BINARY_TRANSLATION
@@ -312,6 +322,43 @@ namespace riscv
 		}
 		int32_t upper_imm() const noexcept {
 			return offset << 8;
+		}
+	};
+
+	// New extended bytecodes that haven't been implemented everywhere yet
+#if defined(RISCV_WASM_DISPATCH) || (defined(RISCV_ASM_DISPATCH) \
+	&& !defined(__x86_64__) && !defined(_M_X64))
+	static constexpr bool extended_bytecodes = false;
+#else
+	static constexpr bool extended_bytecodes = true;
+#endif
+
+	// FMSUB and FNMSUB
+	union FasterFusedMultiply
+	{
+		static constexpr uint8_t DOUBLE = 0x80; // Otherwise single precision
+		static constexpr uint8_t NEGATE_PRODUCT = 0x40; // FNMSUB, otherwise FMSUB
+		uint32_t whole;
+
+		struct
+		{
+			uint8_t rd_flags;
+			uint8_t rs1;
+			uint8_t rs2;
+			uint8_t rs3;
+		};
+
+		RISCV_ALWAYS_INLINE
+		auto get_rd() const noexcept {
+			return rd_flags & 31;
+		}
+		RISCV_ALWAYS_INLINE
+		bool is_double() const noexcept {
+			return rd_flags & DOUBLE;
+		}
+		RISCV_ALWAYS_INLINE
+		bool negate_product() const noexcept {
+			return rd_flags & NEGATE_PRODUCT;
 		}
 	};
 
