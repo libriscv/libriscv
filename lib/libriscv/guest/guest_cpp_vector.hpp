@@ -99,30 +99,24 @@ struct alignas(guest_word_align<W>) GuestStdVector {
 	}
 
 	void push_back(machine_t& machine, T&& value) {
-		if (size_bytes() >= capacity_bytes())
-			this->increase_capacity(machine);
-		T* array = machine.memory.template memarray<T>(this->data(), size() + 1);
-		new (&array[size()]) T(std::move(value));
-		this->relocate_element(machine, array, size());
+		auto [array, index] = this->prepare_push(machine);
+		new (&array[index]) T(std::move(value));
+		this->relocate_element(machine, array, index);
 		this->ptr_end += sizeof(T);
 	}
 	void push_back(machine_t& machine, const T& value) {
-		if (size_bytes() >= capacity_bytes())
-			this->increase_capacity(machine);
-		T* array = machine.memory.template memarray<T>(this->data(), size() + 1);
-		new (&array[size()]) T(value);
-		this->relocate_element(machine, array, size());
+		auto [array, index] = this->prepare_push(machine);
+		new (&array[index]) T(value);
+		this->relocate_element(machine, array, index);
 		this->ptr_end += sizeof(T);
 	}
 
 	// Specialization for std::string and std::string_view
 	void push_back(machine_t& machine, std::string_view value) {
 		static_assert(std::is_same_v<T, GuestStdString<W>>, "GuestStdVector: T must be a GuestStdString<W>");
-		if (size_bytes() >= capacity_bytes())
-			this->increase_capacity(machine);
-		T* array = machine.memory.template memarray<T>(this->data(), size() + 1);
-		const gaddr_t address = this->ptr_begin + size() * sizeof(T);
-		new (&array[size()]) T(machine, address, value);
+		auto [array, index] = this->prepare_push(machine);
+		const gaddr_t address = this->ptr_begin + index * sizeof(T);
+		new (&array[index]) T(machine, address, value);
 		this->ptr_end += sizeof(T);
 	}
 	// Specialization for std::vector<U>
@@ -140,14 +134,20 @@ struct alignas(guest_word_align<W>) GuestStdVector {
 	}
 
 	void append(machine_t& machine, const T* values, std::size_t count) {
-		if (size_bytes() + count * sizeof(T) > capacity_bytes())
-			this->reserve(machine, size() + count);
-		T* array = machine.memory.template memarray<T>(this->data(), size() + count);
-		for (std::size_t i = 0; i < count; i++) {
-			new (&array[size() + i]) T(values[i]);
-			this->relocate_element(machine, array, size() + i);
+		// Cache the size because element writes can overwrite the vector header.
+		const std::size_t old_size = size();
+		const std::size_t new_size = old_size + count;
+		// Reject overflow before using the new size to allocate the buffer.
+		if (new_size < old_size)
+			throw std::runtime_error("Appending elements would overflow the guest std::vector size");
+		if (new_size > capacity())
+			this->reserve(machine, new_size);
+		T* array = machine.memory.template memarray<T>(this->data(), new_size);
+		for (std::size_t i = old_size; i < new_size; i++) {
+			new (&array[i]) T(values[i - old_size]);
+			this->relocate_element(machine, array, i);
 		}
-		this->ptr_end += count * sizeof(T);
+		this->ptr_end = this->ptr_begin + new_size * sizeof(T);
 	}
 
 	void clear(machine_t& machine) {
@@ -284,6 +284,9 @@ struct alignas(guest_word_align<W>) GuestStdVector {
 	{
 		if (elements <= capacity())
 			return;
+		// The guest may report a capacity smaller than the current size.
+		if (size() > elements)
+			throw std::runtime_error("Requested capacity is smaller than the guest std::vector size");
 
 		GuestStdVector<W, T> old_vec(std::move(*this));
 		// Allocate new memory
@@ -291,9 +294,11 @@ struct alignas(guest_word_align<W>) GuestStdVector {
 		(void)self;
 		if (!old_vec.empty()) {
 			std::copy(old_vec.as_array(machine), old_vec.as_array(machine) + old_vec.size(), array);
-			// Free the old vector manually (as we don't want to call the destructor(s))
-			machine.arena().free(old_vec.ptr_begin);
 		}
+		// Release the old buffer even if the vector is empty.
+		// The new buffer owns the elements, so skip their destructors.
+		if (old_vec.ptr_begin != 0)
+			machine.arena().free(old_vec.ptr_begin);
 		this->ptr_end = this->ptr_begin + old_vec.size() * sizeof(T);
 		// Adjust the elements that point back into themselves (std::string
 		// small-string optimization, std::unordered_map bucket pointers)
@@ -321,6 +326,18 @@ struct alignas(guest_word_align<W>) GuestStdVector {
 private:
 	void increase_capacity(machine_t& machine) {
 		this->reserve(machine, capacity() * 2 + 4);
+	}
+
+	/// @brief Reserve space and return the array and insertion index.
+	/// Save the index before the new element can overwrite the vector header.
+	std::tuple<T *, std::size_t> prepare_push(machine_t& machine) {
+		if (size_bytes() >= capacity_bytes())
+			this->increase_capacity(machine);
+		const std::size_t index = size();
+		// Reject an element count that would wrap to zero.
+		if (index + 1 < index)
+			throw std::runtime_error("Adding an element would overflow the guest std::vector size");
+		return { machine.memory.template memarray<T>(this->data(), index + 1), index };
 	}
 
 	std::tuple<T *, gaddr_t> alloc(machine_t& machine, std::size_t elements) {

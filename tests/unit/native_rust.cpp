@@ -22,6 +22,7 @@
 #include <libriscv/guest/guest_rust_box.hpp>
 #include <libriscv/guest/guest_rust_enum.hpp>
 #include <libriscv/guest/guest_rust_attributes.hpp>
+#include <limits>
 
 extern std::vector<uint8_t> build_rust_and_load(
 	const std::string& code, const std::string& args = "-C opt-level=2");
@@ -2068,8 +2069,44 @@ TEST_CASE("Rust Vec host API surface", "[RustNative]")
 	REQUIRE(guest.live_allocations() == allocs_before);
 }
 
-// The remaining GuestRustString operations. The capacity is what says whether
-// an allocation is being reused or replaced, as the length alone cannot.
+TEST_CASE("GuestRustVec::push_back rejects length overflow", "[RustNative]")
+{
+	if (!rust_toolchain_available())
+		SKIP("No riscv64gc-unknown-linux-gnu Rust toolchain available");
+
+	RustGuest guest;
+	guest.warmup();
+	const unsigned allocs_before = guest.live_allocations();
+
+	// Adding one to MAX_LEN would wrap the length to zero.
+	constexpr auto MAX_LEN = std::numeric_limits<uint64_t>::max();
+	{
+		ScopedRustVec<uint32_t> vec(guest.machine, std::vector<uint32_t>{ 1, 2, 3 });
+		const auto cap = vec->cap;
+		vec->cap = MAX_LEN;
+		vec->len = MAX_LEN;
+		const uint32_t value = 4;
+		REQUIRE_THROWS_AS(vec->push_back(guest.machine, value), std::runtime_error);
+		REQUIRE_THROWS_AS(vec->push_back(guest.machine, uint32_t(4)), std::runtime_error);
+		REQUIRE(vec->len == MAX_LEN);
+		vec->cap = cap;
+		vec->len = 3;
+		vec->push_back(guest.machine, value);
+		REQUIRE(vec->to_vector(guest.machine) == std::vector<uint32_t>{ 1, 2, 3, 4 });
+	}
+	{
+		ScopedRustVec<RustString> vec(guest.machine, std::vector<std::string>{ "one" });
+		const auto cap = vec->cap;
+		vec->cap = MAX_LEN;
+		vec->len = MAX_LEN;
+		REQUIRE_THROWS_AS(vec->push_back(guest.machine, "two"), std::runtime_error);
+		vec->cap = cap;
+		vec->len = 1;
+	}
+	REQUIRE(guest.live_allocations() == allocs_before);
+}
+
+// Track capacity to check when GuestRustString reuses its buffer.
 TEST_CASE("Rust String host API surface", "[RustNative]")
 {
 	if (!rust_toolchain_available())

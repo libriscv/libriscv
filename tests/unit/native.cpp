@@ -1340,7 +1340,7 @@ TEST_CASE("VM calls with std::unordered_map", "[Native]")
 		- machine.arena().deallocation_counter() == allocs_before);
 }
 
-TEST_CASE("Scoped arena objects corrupted by the guest", "[Native]")
+TEST_CASE("Scoped arena objects handle corrupted guest containers", "[Native]")
 {
 	if (is_zig()) // Requires the libstdc++ container layouts.
 		return;
@@ -1354,6 +1354,14 @@ TEST_CASE("Scoped arena objects corrupted by the guest", "[Native]")
 	extern "C" __attribute__((used, retain))
 	void corrupt_vector(std::vector<std::string>& vec) {
 		((unsigned long*)&vec)[0] = 0x10; // begin
+	}
+	extern "C" __attribute__((used, retain))
+	void corrupt_vector_capacity(std::vector<int>& vec) {
+		((unsigned long*)&vec)[2] = ((unsigned long*)&vec)[0]; // Set the capacity to zero.
+	}
+	extern "C" __attribute__((used, retain))
+	void corrupt_vector_end(std::vector<unsigned char>& vec) {
+		((unsigned long*)&vec)[1] = ((unsigned long*)&vec)[0] - 16; // Set end to 16 bytes before begin.
 	}
 	extern "C" __attribute__((used, retain))
 	void corrupt_map(std::unordered_map<std::string, int>& map) {
@@ -1392,6 +1400,93 @@ TEST_CASE("Scoped arena objects corrupted by the guest", "[Native]")
 		REQUIRE_THROWS(vec->free(machine));
 	}
 	{
+		// Reject growth if the new buffer cannot hold all 2048 elements.
+		ScopedCppVector<int> vec(machine, std::vector<int>(2048, 1234));
+		machine.vmcall("corrupt_vector_capacity", vec);
+		REQUIRE(vec->size() == 2048);
+		REQUIRE(vec->capacity() == 0);
+		const auto data = vec->data();
+		REQUIRE_THROWS_WITH(vec->push_back(machine, 1),
+			Catch::Matchers::ContainsSubstring("Requested capacity is smaller than the guest std::vector size"));
+		REQUIRE_THROWS_WITH(vec->reserve(machine, 2047),
+			Catch::Matchers::ContainsSubstring("Requested capacity is smaller than the guest std::vector size"));
+		// Both calls leave the data pointer and size unchanged.
+		REQUIRE(vec->data() == data);
+		REQUIRE(vec->size() == 2048);
+		// Reserving space for all elements preserves their values.
+		vec->reserve(machine, 2049);
+		REQUIRE(vec->to_vector(machine) == std::vector<int>(2048, 1234));
+	}
+	{
+		// If the size wraps, append could write before the start of the buffer.
+		ScopedCppVector<uint8_t> vec(machine, std::vector<uint8_t>(64, 1));
+		const auto end = vec->ptr_end;
+		const std::vector<uint8_t> more(32, 2);
+		machine.vmcall("corrupt_vector_end", vec);
+		REQUIRE(vec->size() == size_t(0) - 16);
+		REQUIRE_THROWS_WITH(vec->append(machine, more.data(), more.size()),
+			Catch::Matchers::ContainsSubstring("would overflow the guest std::vector size"));
+		// Leave room for the first append. The second requires a larger buffer.
+		vec->ptr_end = end - 32;
+		vec->append(machine, more.data(), more.size());
+		vec->append(machine, more.data(), more.size());
+		std::vector<uint8_t> expected(32, 1);
+		expected.resize(96, 2);
+		REQUIRE(vec->to_vector(machine) == expected);
+	}
+	{
+		// Place the vector header inside the buffer. Overwriting the end pointer
+		// during append must not change the remaining write offsets.
+		using Vec = CppVector<uint8_t>;
+		const auto buffer = machine.arena().malloc(256);
+		machine.memory.memset(buffer, 0, 256);
+		auto* vec = machine.memory.memarray<Vec>(buffer + 8, 1);
+		vec->ptr_begin = buffer;
+		vec->ptr_end = buffer;
+		vec->ptr_capacity = buffer + 256;
+		// Overwrite the end pointer so the vector reports a size of 128 bytes.
+		uint64_t words[8] {0, buffer, buffer + 128, buffer + 256, 5, 6, 7, 8};
+		vec->append(machine, (const uint8_t*)words, sizeof(words));
+		for (size_t i = 3; i < 8; i++)
+			REQUIRE(machine.memory.read<uint64_t>(buffer + i * 8) == words[i]);
+		REQUIRE(vec->size() == sizeof(words));
+		machine.arena().free(buffer);
+	}
+	{
+		// The string length and inline data overwrite the vector's begin and end
+		// pointers. Relocation must use the original insertion index.
+		using Vec = CppVector<CppString>;
+		const auto buffer = machine.arena().malloc(256);
+		machine.memory.memset(buffer, 0, 256);
+		auto* vec = machine.memory.memarray<Vec>(buffer + 8, 1);
+		auto push = [&] (auto&& push_value) {
+			vec->ptr_begin = buffer;
+			vec->ptr_end = buffer;
+			vec->ptr_capacity = buffer + 256;
+			push_value();
+			// Check that the bytes after the first string remain zero.
+			for (size_t i = sizeof(CppString); i < 256; i += 8)
+				REQUIRE(machine.memory.read<uint64_t>(buffer + i) == 0);
+		};
+		const uint64_t end = 8 + 2 * sizeof(CppString);
+		const CppString str(machine, 0, std::string_view((const char*)&end, sizeof(end)));
+		push([&] { vec->push_back(machine, str); });
+		push([&] { vec->push_back(machine, CppString(str)); });
+		machine.arena().free(buffer);
+	}
+	{
+		// Adding one to SIZE_MAX would wrap the size to zero.
+		ScopedCppVector<uint8_t> vec(machine, std::vector<uint8_t>(64, 1));
+		const auto end = vec->ptr_end;
+		vec->ptr_end = vec->ptr_begin - 1;
+		vec->ptr_capacity = vec->ptr_begin - 1;
+		const uint8_t value = 2;
+		REQUIRE_THROWS_WITH(vec->push_back(machine, value),
+			Catch::Matchers::ContainsSubstring("would overflow the guest std::vector size"));
+		vec->ptr_end = end;
+		vec->ptr_capacity = end;
+	}
+	{
 		ScopedCppMap<CppString, int> map(machine);
 		for (int i = 0; i < 8; i++)
 			map->insert_or_assign(machine, map.address(), "key that is not SSO " + std::to_string(i), i);
@@ -1419,6 +1514,31 @@ TEST_CASE("Scoped arena objects corrupted by the guest", "[Native]")
 
 	ScopedCppVector<CppString> vec(machine, strings);
 	REQUIRE(vec->to_string_vector(machine) == strings);
+}
+
+TEST_CASE("GuestStdVector::reserve frees an empty vector's old buffer", "[Native]")
+{
+	riscv::Machine<RISCV64> machine { std::string_view{} };
+	// Reserve the first page so the heap starts above the null address.
+	machine.memory.mmap_allocate(4096);
+	setup_native_system_calls(machine, 1UL << 20);
+
+	const auto bytes_used = machine.arena().bytes_used();
+	{
+		CppVector<int> vec;
+		// Grow the buffer before inserting any elements.
+		vec.reserve(machine, 16);
+		vec.reserve(machine, 64);
+		// Grow the buffer again after clear() resets the size.
+		vec.push_back(machine, 1);
+		vec.clear(machine);
+		REQUIRE(vec.capacity() == 64);
+		vec.reserve(machine, 256);
+		vec.push_back(machine, 2);
+		REQUIRE(vec.to_vector(machine) == std::vector<int>{ 2 });
+		vec.free(machine);
+	}
+	REQUIRE(machine.arena().bytes_used() == bytes_used);
 }
 
 TEST_CASE("Unordered map system call", "[Native]")

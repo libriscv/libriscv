@@ -2,6 +2,7 @@
 #include "guest_arena_object.hpp"
 #include "guest_rust_string.hpp"
 #include <algorithm>
+#include <limits>
 #include <vector>
 
 namespace riscv {
@@ -156,13 +157,13 @@ struct alignas(guest_word_align<W>) GuestRustVec {
 	auto end(machine_t& machine) { return as_array(machine) + this->len; }
 
 	void push_back(machine_t& machine, const T& value) {
-		this->reserve(machine, std::size_t(this->len) + 1);
+		this->reserve_one(machine);
 		T* array = machine.memory.template memarray<T>(this->ptr, this->len + 1);
 		new (&array[this->len]) T(value);
 		this->len += 1;
 	}
 	void push_back(machine_t& machine, T&& value) {
-		this->reserve(machine, std::size_t(this->len) + 1);
+		this->reserve_one(machine);
 		T* array = machine.memory.template memarray<T>(this->ptr, this->len + 1);
 		new (&array[this->len]) T(std::move(value));
 		this->len += 1;
@@ -171,7 +172,7 @@ struct alignas(guest_word_align<W>) GuestRustVec {
 	void push_back(machine_t& machine, std::string_view value) {
 		static_assert(is_guest_ruststring<W, T>::value,
 			"GuestRustVec: T must be a GuestRustString<W>");
-		this->reserve(machine, std::size_t(this->len) + 1);
+		this->reserve_one(machine);
 		T str(machine, value);
 		T* array = machine.memory.template memarray<T>(this->ptr, this->len + 1);
 		new (&array[this->len]) T(str);
@@ -294,6 +295,14 @@ struct alignas(guest_word_align<W>) GuestRustVec {
 	}
 
 private:
+	/// @brief Reserve space for one more element.
+	/// Reject the maximum guest length because adding one would wrap to zero.
+	void reserve_one(machine_t& machine) {
+		if (this->len == std::numeric_limits<gaddr_t>::max())
+			throw std::runtime_error("Adding an element would overflow the guest Rust Vec length");
+		this->reserve(machine, std::size_t(this->len) + 1);
+	}
+
 	/// @brief Drop the elements [begin, end), which follows the vector's
 	/// pointer, and so is one level deeper into a tree of guest objects.
 	void free_elements(machine_t& machine, std::size_t begin, std::size_t end,
