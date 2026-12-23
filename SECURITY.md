@@ -13,6 +13,8 @@ In order for libriscv to operate as a proper sandbox, one must adhere to these s
 - The filesystem and network socket features need to be disabled.
   - For the C++ API this applies only if you call `machine.setup_linux_syscalls(true, true);`. Set each argument to false in order to disable files and sockets respectively. If you do not need Linux system calls, simply do not call `setup_linux_syscalls` at all, and consider the lighter variants instead.
   - For the C API the strict_sandbox mode should be enabled, which disables files and sockets.
+- Disable paging for strict memory limits and less surface, as paging can inflate memory totals
+	- Running out of memory is harmless in some cases (games) and problematic in others (live services)
 - When instantiating a machine, make sure the max memory limit is suitably low.
 - When initializing a program or calling a function, use a low instruction limit.
 - Disable automatic printing to stdout using `machine.set_printer()`.
