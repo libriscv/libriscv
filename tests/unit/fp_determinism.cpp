@@ -6,9 +6,10 @@
 using namespace riscv;
 
 // Results that used to depend on the host: on how wide its long double is, and
-// on whether the compiler fuses the negation in -fma(a, b, c). The instructions
+// on whether the compiler fuses the negation in -fma(a, b, c), and on which
+// 128-bit multiplication the compiler offers. The instructions
 // are encoded by hand, so that no RISC-V compiler is needed (eg. on Windows).
-static constexpr uint32_t FA0 = 10, FA1 = 11, FA2 = 12, A0 = 10;
+static constexpr uint32_t FA0 = 10, FA1 = 11, FA2 = 12, A0 = 10, A1 = 11;
 enum : uint32_t { RNE = 0, RTZ, RDN, RUP, RMM };
 
 static constexpr uint32_t fnmadd(uint32_t fmt) {
@@ -16,6 +17,11 @@ static constexpr uint32_t fnmadd(uint32_t fmt) {
 }
 static constexpr uint32_t fcvt_from_int64(uint32_t fmt, bool is_unsigned, uint32_t rm) {
 	return (0x68 | fmt) << 25 | (is_unsigned ? 3u : 2u) << 20 | A0 << 15 | rm << 12 | FA0 << 7 | 0x53;
+}
+
+enum : uint32_t { MULH = 1, MULHSU, MULHU };
+static constexpr uint32_t multiply_high(uint32_t funct3) {
+	return 1 << 25 | A1 << 20 | A0 << 15 | funct3 << 12 | A0 << 7 | 0x33;
 }
 
 static void execute(Machine<RISCV64>& machine, uint32_t instruction)
@@ -57,6 +63,14 @@ static float to_float(uint64_t value, bool is_unsigned, uint32_t rm)
 	machine.cpu.reg(A0) = value;
 	execute(machine, fcvt_from_int64(0, is_unsigned, rm));
 	return machine.cpu.registers().getfl(FA0).f32[0];
+}
+static uint64_t high_half(uint32_t funct3, uint64_t a, uint64_t b)
+{
+	Machine<RISCV64> machine { std::string_view{}, { .memory_max = 65536 } };
+	machine.cpu.reg(A0) = a;
+	machine.cpu.reg(A1) = b;
+	execute(machine, multiply_high(funct3));
+	return machine.cpu.reg(A0);
 }
 
 TEST_CASE("FNMADD keeps the sign of an exact zero", "[FP]")
@@ -107,4 +121,34 @@ TEST_CASE("64-bit integers convert in every rounding mode", "[FP]")
 	// Halfway between the largest double below 2^64 and 2^64
 	REQUIRE(to_double(UINT64_MAX - 1023, true, RMM) == 18446744073709551616.0);
 	REQUIRE(to_double(uint64_t(INT64_MIN), false, RDN) == -9223372036854775808.0);
+}
+
+TEST_CASE("High half of a 64-bit multiplication", "[Integer]")
+{
+	constexpr uint64_t min = 1ull << 63; // INT64_MIN when signed
+	constexpr uint64_t max = INT64_MAX;
+	constexpr uint64_t neg = -1ull; // UINT64_MAX when unsigned
+	// Both operands are signed
+	REQUIRE(high_half(MULH, neg, 3) == neg);
+	REQUIRE(high_half(MULH, 3, neg) == neg);
+	REQUIRE(high_half(MULH, neg, neg) == 0);
+	REQUIRE(high_half(MULH, min, min) == 1ull << 62);
+	REQUIRE(high_half(MULH, min, max) == 0xC000000000000000);
+	REQUIRE(high_half(MULH, max, max) == 0x3FFFFFFFFFFFFFFF);
+	REQUIRE(high_half(MULH, neg, 0) == 0);
+	// Only the first operand is signed
+	REQUIRE(high_half(MULHSU, neg, 3) == neg);
+	REQUIRE(high_half(MULHSU, 3, neg) == 2);
+	REQUIRE(high_half(MULHSU, neg, neg) == neg);
+	REQUIRE(high_half(MULHSU, min, 2) == neg);
+	REQUIRE(high_half(MULHSU, min, neg) == min);
+	REQUIRE(high_half(MULHSU, max, min) == 0x3FFFFFFFFFFFFFFF);
+	REQUIRE(high_half(MULHSU, neg, 0) == 0);
+	// Neither operand is signed
+	REQUIRE(high_half(MULHU, neg, 3) == 2);
+	REQUIRE(high_half(MULHU, neg, neg) == neg - 1);
+	REQUIRE(high_half(MULHU, min, min) == 1ull << 62);
+	// Carries between the 32-bit partial products
+	REQUIRE(high_half(MULHU, 0xFFFFFFFF, 0x100000001) == 0);
+	REQUIRE(high_half(MULHU, 0x1FFFFFFFF, 0x1FFFFFFFF) == 3);
 }
