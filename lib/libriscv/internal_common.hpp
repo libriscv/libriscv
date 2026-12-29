@@ -77,7 +77,7 @@ namespace riscv
 		return (uint64_t)__mulh((int64_t)a, (int64_t)b);
 	}
 	static inline uint64_t mulhsu64(uint64_t a, uint64_t b) noexcept {
-		return __umulh(a, b);
+		return __umulh(a, b) - (int64_t(a) < 0 ? b : 0);
 	}
 #elif defined(__SIZEOF_INT128__)
 	static inline uint64_t mulhu64(uint64_t a, uint64_t b) noexcept {

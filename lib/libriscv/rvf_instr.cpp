@@ -21,39 +21,32 @@ namespace riscv
 	static inline F fcvt_from_integer(T value, unsigned rm, bool& inexact) {
 		const F converted = F(value);
 		if constexpr (fcsr_emulation) {
-			const long double exact = (long double)value;
-			inexact = (long double)converted != exact;
+			// Compare magnitudes as integers. long double cannot be used here: it
+			// is only a double with the MSVC ABI.
+			const bool negative = value < T(0);
+			const uint64_t exact = negative ? uint64_t(0) - uint64_t(value) : uint64_t(value);
+			const auto magnitude = [] (F f) -> uint64_t { // 2^64 wraps to zero
+				f = std::fabs(f);
+				return f >= F(18446744073709551616.0) ? 0 : uint64_t(f);
+			};
+			const uint64_t rounded = magnitude(converted);
+			inexact = rounded != exact;
 			if (inexact) {
-				// The host cast is round-to-nearest-even; adjust the result
-				// for the other RISC-V rounding modes using the float grid.
-				const long double cld = (long double)converted;
+				// The host cast is round-to-nearest-even. Move one step where
+				// another mode asks for the other neighbor.
+				const bool above = std::fabs(converted) >= F(18446744073709551616.0) || rounded > exact;
+				const F inward  = std::nextafter(converted, F(0.0));
+				const F outward = std::nextafter(converted, negative ? F(-INFINITY) : F(INFINITY));
 				switch (rm) {
 				case 0x1: // RTZ: toward zero
-					// Adjust only when the RNE result moved away from zero
-					// (|cld| > |exact|); when it already rounded toward zero
-					// (|cld| < |exact|) the RNE result is the RTZ result.
-					if (exact > 0.0L && cld > exact) return std::nextafter(converted, F(0.0f));
-					if (exact < 0.0L && cld < exact) return std::nextafter(converted, F(0.0f));
-					break;
+					return above ? inward : converted;
 				case 0x2: // RDN: toward -inf
-					if (cld > exact) return std::nextafter(converted, F(-INFINITY));
-					break;
+					return negative ? (above ? converted : outward) : (above ? inward : converted);
 				case 0x3: // RUP: toward +inf
-					if (cld < exact) return std::nextafter(converted, F(INFINITY));
+					return negative ? (above ? inward : converted) : (above ? converted : outward);
+				case 0x4: // RMM: ties away from zero
+					if (!above && magnitude(outward) - exact == exact - rounded) return outward;
 					break;
-				case 0x4: { // RMM: ties away from zero
-					// RMM differs from RNE *only* at an exact halfway point,
-					// where it takes the larger magnitude instead of the even
-					// significand. Everywhere else nearest is nearest, so the
-					// host cast is already right.
-					if (fabsl(cld) < fabsl(exact)) {
-						const F away = std::nextafter(converted,
-							converted < F(0.0) ? F(-INFINITY) : F(INFINITY));
-						if (fabsl((long double)away - exact) == fabsl(exact - cld))
-							return away;
-					}
-					break;
-				}
 				default: break; // RNE (0)
 				}
 			}
@@ -84,7 +77,7 @@ namespace riscv
 		if constexpr (fcsr_emulation) {
 			auto& fcsr = cpu.registers().fcsr();
 			fcsr.fflags = 0;
-			if (std::isnan(exact) || std::isnan(inexact)) {
+			if (std::isnan(inexact)) {
 				fcsr.fflags |= 16;
 				// Canonical NaN
 				if constexpr (sizeof(T) == 4)
@@ -286,7 +279,7 @@ namespace riscv
 		auto& rs2 = cpu.registers().getfl(fi.R4type.rs2);
 		auto& rs3 = cpu.registers().getfl(fi.R4type.rs3);
 		// RISC-V spec §11.6: FMA must round only once (fused).
-		// FNMADD = -(rs1*rs2) - rs3 = -fma(rs1, rs2, rs3).
+		// FNMADD = -(rs1*rs2) - rs3 = fma(-rs1, rs2, -rs3).
 		if (fi.R4type.funct2 == 0x0) { // float32
 			// RV64 NaN-boxing: an operand whose upper 32 bits are not all
 			// ones is read as the canonical quiet NaN, not as its low word.
@@ -300,12 +293,12 @@ namespace riscv
 			}
 			// rd may also be a source: read the sources before writing it
 			const float a = rs1.f32[0], b = rs2.f32[0], c = rs3.f32[0];
-			dst.set_float(-std::fma(a, b, c));
+			dst.set_float(std::fma(-a, b, -c));
 			fsflags(cpu, (double)-a * (double)b - (double)c, dst.f32[0]);
 		} else if (fi.R4type.funct2 == 0x1) { // float64
 			// rd may also be a source: read the sources before writing it
 			const double a = rs1.f64, b = rs2.f64, c = rs3.f64;
-			dst.f64 = -std::fma(a, b, c);
+			dst.f64 = std::fma(-a, b, -c);
 			fsflags(cpu, (long double)-a * (long double)b - (long double)c, dst.f64);
 		} else {
 			cpu.trigger_exception(ILLEGAL_OPERATION);
