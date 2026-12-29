@@ -122,7 +122,7 @@ namespace riscv
 				const bool overflow = __builtin_add_overflow(pc, imm, &addr);
 #endif
 
-				if (!this->is_within(addr, 4) || (addr % PCAL) != 0 || overflow)
+				if (!this->is_within(addr, PCAL) || (addr % PCAL) != 0 || overflow)
 				{
 					// Use invalid instruction for out-of-bounds branches
 					// or misaligned jumps. It is strictly a cheat, but
@@ -270,10 +270,10 @@ namespace riscv
 
 				// The destination address also needs to be within
 				// the current execute segment, as an optimization.
-				if (this->is_within(addr, 4) && is_aligned)
+				if (this->is_within(addr, PCAL) && is_aligned)
 				{
 					const int32_t diff = addr - pc;
-					if (!this->is_within(pc + diff, 4))
+					if (!this->is_within(pc + diff, PCAL))
 					{
 						return RV32I_BC_INVALID;
 					}
@@ -518,7 +518,7 @@ namespace riscv
 				const int32_t imm = ci.CJ.signed_imm();
 				const auto addr = pc + imm;
 
-				if (!this->is_within(addr, 4) || (addr % PCAL) != 0)
+				if (!this->is_within(addr, PCAL) || (addr % PCAL) != 0)
 				{
 					return RV32I_BC_INVALID;
 				}
