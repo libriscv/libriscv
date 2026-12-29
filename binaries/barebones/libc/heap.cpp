@@ -70,6 +70,8 @@ void* memalign(size_t align, size_t bytes)
 		bool aligned = ((uintptr_t)ptr & (align-1)) == 0;
 		if (aligned) break;
 		sys_free(ptr);
+		ptr = nullptr;
+		if (freecounter == 1024) break; // A fragmented heap: give up
 		// Allocate 8 bytes to advance the next pointer
 		freelist[freecounter++] = sys_malloc(8);
 	}
