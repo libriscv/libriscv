@@ -35,7 +35,7 @@ struct alignas(guest_word_align<W>) GuestStdVector {
 	GuestStdVector(machine_t& machine, const std::vector<std::string>& vec)
 		: ptr_begin(0), ptr_end(0), ptr_capacity(0)
 	{
-		static_assert(std::is_same_v<T, GuestStdString<W>>, "GuestStdVector<T> must be a vector of GuestStdString<W>");
+		static_assert(is_guest_stdstring<W, T>::value, "This operation requires T to represent a guest std::string");
 		if (vec.empty())
 			return;
 
@@ -113,7 +113,7 @@ struct alignas(guest_word_align<W>) GuestStdVector {
 
 	// Specialization for std::string and std::string_view
 	void push_back(machine_t& machine, std::string_view value) {
-		static_assert(std::is_same_v<T, GuestStdString<W>>, "GuestStdVector: T must be a GuestStdString<W>");
+		static_assert(is_guest_stdstring<W, T>::value, "This operation requires T to represent a guest std::string");
 		auto [array, index] = this->prepare_push(machine);
 		const gaddr_t address = this->ptr_begin + index * sizeof(T);
 		new (&array[index]) T(machine, address, value);
@@ -199,7 +199,7 @@ struct alignas(guest_word_align<W>) GuestStdVector {
 	/// @param machine The RISC-V machine
 	/// @return A vector of strings
 	std::vector<std::string> to_string_vector(const machine_t& machine) const {
-		if constexpr (std::is_same_v<T, GuestStdString<W>>) {
+		if constexpr (is_guest_stdstring<W, T>::value) {
 			std::vector<std::string> vec;
 			const size_t elements = size();
 			const T *array = machine.memory.template memarray<T>(data(), elements);
@@ -208,13 +208,13 @@ struct alignas(guest_word_align<W>) GuestStdVector {
 				vec.push_back(array[i].to_string(machine));
 			return vec;
 		} else {
-			throw std::runtime_error("GuestStdVector: T must be a GuestStdString<W>");
+			throw std::runtime_error("to_string_vector() requires a vector of guest strings");
 		}
 	}
 
 	void assign(machine_t& machine, const std::vector<std::string>& vec)
 	{
-		static_assert(std::is_same_v<T, GuestStdString<W>>, "GuestStdVector<T> must be a vector of GuestStdString<W>");
+		static_assert(is_guest_stdstring<W, T>::value, "This operation requires T to represent a guest std::string");
 		this->free(machine);
 		if (vec.empty())
 			return;

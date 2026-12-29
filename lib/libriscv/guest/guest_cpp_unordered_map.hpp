@@ -746,17 +746,17 @@ template struct GuestStdUnorderedMapLayout<8>;
 // The node sizes, as measured with RISC-V GCC 12 and 14
 static_assert(sizeof(GuestHashNode<4, int, int, false>) == 12, "_Hash_node<pair<int, int>>");
 static_assert(sizeof(GuestHashNode<8, int, int, false>) == 16, "_Hash_node<pair<int, int>>");
-static_assert(sizeof(GuestHashNode<4, GuestStdString<4>, int, true>) == 36, "_Hash_node<pair<string, int>>");
-static_assert(sizeof(GuestHashNode<8, GuestStdString<8>, int, true>) == 56, "_Hash_node<pair<string, int>>");
+static_assert(sizeof(GuestHashNode<4, GuestLibstdcppString<4>, int, true>) == 36, "_Hash_node<pair<string, int>>");
+static_assert(sizeof(GuestHashNode<8, GuestLibstdcppString<8>, int, true>) == 56, "_Hash_node<pair<string, int>>");
 // A string-keyed map with a custom hash function has no cached hash code
-static_assert(sizeof(GuestHashNode<4, GuestStdString<4>, int, false>) == 32, "_Hash_node<pair<string, int>>");
-static_assert(sizeof(GuestHashNode<8, GuestStdString<8>, int, false>) == 48, "_Hash_node<pair<string, int>>");
-static_assert(sizeof(GuestHashNode<4, GuestStdString<4>, GuestStdString<4>, true>) == 56, "_Hash_node<pair<string, string>>");
-static_assert(sizeof(GuestHashNode<8, GuestStdString<8>, GuestStdString<8>, true>) == 80, "_Hash_node<pair<string, string>>");
+static_assert(sizeof(GuestHashNode<4, GuestLibstdcppString<4>, int, false>) == 32, "_Hash_node<pair<string, int>>");
+static_assert(sizeof(GuestHashNode<8, GuestLibstdcppString<8>, int, false>) == 48, "_Hash_node<pair<string, int>>");
+static_assert(sizeof(GuestHashNode<4, GuestLibstdcppString<4>, GuestLibstdcppString<4>, true>) == 56, "_Hash_node<pair<string, string>>");
+static_assert(sizeof(GuestHashNode<8, GuestLibstdcppString<8>, GuestLibstdcppString<8>, true>) == 80, "_Hash_node<pair<string, string>>");
 // A 64-bit value is 8-aligned on a 32-bit guest too, which is a layout the host
 // does not always share (see guest_alignof in guest_common.hpp)
-static_assert(sizeof(GuestHashNode<4, GuestStdString<4>, double, true>) == 48, "_Hash_node<pair<string, double>>");
-static_assert(sizeof(GuestHashNode<8, GuestStdString<8>, double, true>) == 56, "_Hash_node<pair<string, double>>");
+static_assert(sizeof(GuestHashNode<4, GuestLibstdcppString<4>, double, true>) == 48, "_Hash_node<pair<string, double>>");
+static_assert(sizeof(GuestHashNode<8, GuestLibstdcppString<8>, double, true>) == 56, "_Hash_node<pair<string, double>>");
 
 /// @brief A guest std::unordered_map that lives in the arena, and which
 /// frees itself (and every node) at the end of the scope.

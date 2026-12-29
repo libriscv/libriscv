@@ -33,6 +33,16 @@ option(RISCV_ASMJIT "Enable exp. native code generation with asmjit" OFF)
 # DYNCALL_PC enables publishing the exact PC of a dyncall instruction before
 # calling the handler. Some overhead, but improves debugging and error reporting.
 option(RISCV_DYNCALL_PC "Publish the exact PC of dyncalls to their handlers" OFF)
+# GuestStdString layout: libc++-fltc for FTLC or libc++ with _LIBCPP_ABI_ALTERNATE_STRING_LAYOUT
+set(RISCV_GUEST_STRING "libstdc++" CACHE STRING "Guest std::string layout")
+set_property(CACHE RISCV_GUEST_STRING PROPERTY STRINGS "libstdc++" "libc++" "libc++-fltc")
+if (RISCV_GUEST_STRING STREQUAL "libc++")
+	set(RISCV_GUEST_STRING_LIBCPP ON)
+elseif (RISCV_GUEST_STRING STREQUAL "libc++-fltc")
+	set(RISCV_GUEST_STRING_LIBCPP_ALT ON)
+elseif (NOT RISCV_GUEST_STRING STREQUAL "libstdc++")
+	message(FATAL_ERROR "libriscv: RISCV_GUEST_STRING must be libstdc++, libc++ or libc++-fltc")
+endif()
 # FLAT_RW_ARENA simplifies the program arena, making the heap area always read-write.
 # Memory before the heap and outside of the arena behaves like before.
 option(RISCV_FLAT_RW_ARENA       "Enable performant flat read-write arena" ON)

@@ -19,7 +19,8 @@ static const int HEAP_SYSCALLS_BASE	  = 470;
 static const int MEMORY_SYSCALLS_BASE = 475;
 static const int THREADS_SYSCALL_BASE = 490;
 
-using CppString = GuestStdString<RISCV64>;
+// GCC guests use libstdc++ regardless of the host's RISCV_GUEST_STRING setting.
+using CppString = GuestLibstdcppString<RISCV64>;
 template <typename T>
 using CppVector = GuestStdVector<RISCV64, T>;
 template <typename K, typename V>
@@ -575,6 +576,282 @@ TEST_CASE("Guest std::string rejects oversized inline lengths", "[Native]")
 
 	machine.simulate(MAX_INSTRUCTIONS);
 	REQUIRE(machine.return_value<int>() == 11);
+}
+
+TEST_CASE("Guest std::string_view layouts", "[Native]")
+{
+	const auto binary = build_and_load("int main() { return 666; }");
+	riscv::Machine<RISCV64> machine { binary };
+	setup_native_system_calls(machine);
+	const uint64_t chars = machine.arena().malloc(64);
+	machine.copy_to_guest(chars, "HelloWorld", 10);
+
+	const auto check = [&]<typename View>(View, std::array<uint64_t, 4> words) {
+		const uint64_t array = machine.arena().malloc(sizeof(words));
+		machine.copy_to_guest(array, words.data(), sizeof(words));
+		const auto views = machine.memory.memspan<View>(array, 2);
+		REQUIRE(views[0].to_view(machine) == "Hello");
+		REQUIRE(views[1].to_string(machine) == "World");
+		REQUIRE(!views[0].empty());
+		machine.arena().free(array);
+	};
+	check(GuestLibstdcppStringView<RISCV64>{}, {5, chars, 5, chars + 5});
+	check(GuestLibcppStringView<RISCV64>{}, {chars, 5, chars + 5, 5});
+
+	// An empty view must never dereference its pointer.
+	GuestLibcppStringView<RISCV64> empty;
+	empty.ptr = 0x7;
+	REQUIRE(empty.empty());
+	REQUIRE(empty.to_view(machine).empty());
+	machine.arena().free(chars);
+}
+
+// Captured from LLVM 21 libc++ on a 64-bit little-endian host.
+// LONG_PTR stands in for the heap address. The test supplies the capacity.
+static constexpr uint64_t LONG_PTR = 0xFEEDFEEDFEEDFEED;
+struct LibcppReference {
+	const char* str;
+	uint64_t words[3];
+	uint64_t alternate[3];
+};
+static const LibcppReference libcpp_references[] {
+	{"", {0, 0, 0}, {0, 0, 0}},
+	{"abc", {0x63626106, 0, 0}, {0x636261, 0, 0x0300000000000000}},
+	{"0123456789abcdefghijkl",
+		{0x363534333231302c, 0x6564636261393837, 0x006c6b6a69686766},
+		{0x3736353433323130, 0x6665646362613938, 0x16006c6b6a696867}},
+	{"0123456789abcdefghijklm", {1, 23, LONG_PTR}, {LONG_PTR, 23, 1ULL << 63}},
+};
+
+template <bool Alternate>
+static void test_libcpp_string_layout()
+{
+	using String = GuestLibcppString<RISCV64, Alternate>;
+	using ScopedString = ScopedArenaObject<RISCV64, String>;
+	static_assert(sizeof(String) == 24, "libc++ std::string layout");
+	static_assert(sizeof(GuestLibcppString<RISCV32, Alternate>) == 12, "libc++ std::string layout");
+	static_assert(String::SSO == 22);
+	static_assert(GuestLibcppString<RISCV32, Alternate>::SSO == 10);
+	static constexpr unsigned ptr_word = Alternate ? 0 : 2;
+	static constexpr unsigned cap_word = Alternate ? 2 : 0;
+	static constexpr uint64_t long_bit = Alternate ? 1ULL << 63 : 1ULL;
+
+	const auto binary = build_and_load("int main() { return 666; }");
+	riscv::Machine<RISCV64> machine { binary };
+	setup_native_system_calls(machine);
+	const auto live = [&] {
+		return machine.arena().allocation_counter() - machine.arena().deallocation_counter();
+	};
+	const unsigned live_allocs = live();
+
+	for (const auto& ref : libcpp_references) {
+		const uint64_t* expected = Alternate ? ref.alternate : ref.words;
+		const std::string_view text { ref.str };
+		// Compare the host's encoding with the libc++ reference.
+		{
+			ScopedString str(machine, text);
+			uint64_t words[3];
+			std::memcpy(words, &*str, sizeof(words));
+			REQUIRE(str->is_long() == (text.size() > String::SSO));
+			if (str->is_long()) {
+				const uint64_t capacity = words[cap_word] & ~long_bit;
+				REQUIRE((words[cap_word] & long_bit) != 0);
+				REQUIRE(capacity % 2 == 0);
+				REQUIRE(capacity >= text.size() + 1);
+				REQUIRE(machine.arena().size(words[ptr_word]) >= capacity);
+				REQUIRE(words[1] == expected[1]);
+				REQUIRE(machine.memory.memstring(words[ptr_word]) == text);
+			} else {
+				for (int i = 0; i < 3; i++)
+					REQUIRE(words[i] == expected[i]);
+			}
+			REQUIRE(str->size() == text.size());
+			REQUIRE(str->empty() == text.empty());
+			REQUIRE(str->to_string(machine) == text);
+		}
+		REQUIRE(live() == live_allocs);
+
+		// Decode the reference with a real guest allocation for long strings.
+		uint64_t words[3];
+		std::memcpy(words, expected, sizeof(words));
+		uint64_t chars = 0;
+		if (words[ptr_word] == LONG_PTR) {
+			chars = machine.arena().malloc(64);
+			machine.copy_to_guest(chars, text.data(), text.size() + 1);
+			words[ptr_word] = chars;
+			words[cap_word] |= 64;
+		}
+		String str;
+		std::memcpy(static_cast<void*>(&str), words, sizeof(words));
+		REQUIRE(str.size() == text.size());
+		REQUIRE(str.to_view(machine) == text);
+		REQUIRE(GuestStdHash<RISCV64, String>::equals(machine, str, text));
+		str.free(machine);
+		REQUIRE(str.empty());
+		REQUIRE(live() == live_allocs);
+	}
+
+	{
+		ScopedString str(machine);
+		REQUIRE(str->empty());
+		for (std::size_t len = 0; len < 64; len++) {
+			const std::string text(len, char('0' + len % 64));
+			str = text;
+			REQUIRE(str->to_string(machine) == text);
+			REQUIRE(str->is_long() == (len > String::SSO));
+		}
+		str = "tiny";
+		REQUIRE(!str->is_long());
+		REQUIRE(str->to_string(machine) == "tiny");
+		REQUIRE(live() == live_allocs + 1);
+	}
+	REQUIRE(live() == live_allocs);
+
+	{
+		// Simulate a guest that shortened the string without releasing its buffer.
+		String str(machine, "a string too long for the inline buffer");
+		uint64_t words[3];
+		std::memcpy(words, &str, sizeof(words));
+		words[1] = 5;
+		std::memcpy(static_cast<void*>(&str), words, sizeof(words));
+		REQUIRE(str.is_long());
+		REQUIRE(str.to_view(machine) == "a str");
+		str.free(machine);
+		REQUIRE(live() == live_allocs);
+	}
+
+	{
+		const String str(machine, "inline");
+		String copy = str;
+		copy.move(0x1000);
+		REQUIRE(copy.to_view(machine) == "inline");
+	}
+
+	{
+		const std::vector<std::string> strings { "Hello,", "World!", "This string is long, not inline" };
+		ScopedCppVector<String> vec(machine, strings);
+		vec->push_back(machine, "0123456789abcdefghijkl");
+		REQUIRE(vec->size() == 4);
+		REQUIRE(vec->to_string_vector(machine)[2] == strings[2]);
+		REQUIRE(vec->to_string_vector(machine)[3] == "0123456789abcdefghijkl");
+
+		ScopedCppVariant<int, String> var(machine, std::string("a variant with a long string"));
+		REQUIRE(var->template get<String>().to_view(machine) == "a variant with a long string");
+
+		ScopedCppMap<String, String> map(machine);
+		for (const auto& s : strings)
+			map->insert_or_assign(machine, map.address(), s, s + s);
+		REQUIRE(map->at(machine, std::string_view(strings[2])).to_view(machine) == strings[2] + strings[2]);
+	}
+	REQUIRE(live() == live_allocs);
+
+	// Forge an inline length one byte above the SSO limit.
+	uint8_t bytes[24] {};
+	bytes[Alternate ? 23 : 0] = Alternate ? 23 : 23 << 1;
+	String bogus;
+	std::memcpy(static_cast<void*>(&bogus), bytes, sizeof(bytes));
+	REQUIRE_THROWS(bogus.to_view(machine));
+	uint64_t words[3] {};
+	words[ptr_word] = 0x1000;
+	words[1] = 32768;
+	words[cap_word] = 32768 | long_bit;
+	std::memcpy(static_cast<void*>(&bogus), words, sizeof(words));
+	REQUIRE_THROWS(bogus.to_view(machine, 1024));
+}
+
+TEST_CASE("Guest libc++ std::string layout", "[Native]")
+{
+	test_libcpp_string_layout<false>();
+	test_libcpp_string_layout<true>();
+}
+
+TEST_CASE("Selected guest std::string", "[Native]")
+{
+#if defined(RISCV_GUEST_STRING_LIBCPP)
+	static_assert(std::is_same_v<GuestStdString<RISCV64>, GuestLibcppString<RISCV64, false>>);
+#elif defined(RISCV_GUEST_STRING_LIBCPP_ALT)
+	static_assert(std::is_same_v<GuestStdString<RISCV64>, GuestLibcppString<RISCV64, true>>);
+#else
+	static_assert(std::is_same_v<GuestStdString<RISCV64>, GuestLibstdcppString<RISCV64>>);
+#endif
+}
+
+TEST_CASE("VM calls with libc++ std::string", "[Native]")
+{
+	if (!is_zig()) // Zig links the guest against libc++.
+		return;
+
+	const auto binary = build_and_load(R"M(
+	#include <string>
+	#include <vector>
+
+	// Both sides must use the same arena so either can free the other's buffers.
+	static long heap_syscall(long number, long arg) {
+		register long a0 __asm__("a0") = arg;
+		register long a7 __asm__("a7") = number;
+		__asm__ volatile("ecall" : "+r"(a0) : "r"(a7) : "memory");
+		return a0;
+	}
+	void* operator new(size_t size) {
+		return (void*)heap_syscall(470, size);
+	}
+	void operator delete(void* ptr) noexcept {
+		heap_syscall(473, (long)ptr);
+	}
+	void operator delete(void* ptr, size_t) noexcept {
+		heap_syscall(473, (long)ptr);
+	}
+
+	extern "C" __attribute__((used, retain))
+	int test(std::string& str, std::vector<std::string>& strings)
+	{
+		for (const auto& s : strings)
+			str += " " + s;
+		for (auto& s : strings)
+			s += s;
+		// Force a heap allocation, then shrink the string below the SSO limit.
+		strings.at(0).resize(100, 'x');
+		strings.at(0).resize(3);
+		strings.push_back("0123456789abcdefghijkl");
+		strings.push_back("0123456789abcdefghijklm");
+		return str.size();
+	}
+
+	int main() {
+		return 666;
+	})M", "-O2 -static", true);
+
+	riscv::Machine<RISCV64> machine { binary };
+	setup_native_system_calls(machine);
+	machine.setup_linux_syscalls();
+	machine.setup_linux(
+		{"vmcall"},
+		{"LC_TYPE=C", "LC_ALL=C", "USER=root"});
+	machine.simulate(MAX_INSTRUCTIONS);
+	REQUIRE(machine.return_value<int>() == 666);
+
+	using String = GuestLibcppString<RISCV64, false>;
+	const auto live = [&] {
+		return machine.arena().allocation_counter() - machine.arena().deallocation_counter();
+	};
+	const unsigned live_allocs = live();
+	for (int i = 0; i < 10; i++) {
+		ScopedArenaObject<RISCV64, String> str(machine, "Hello");
+		ScopedCppVector<String> vec(machine,
+			std::vector<std::string>{ "Hello,", "World!", "This string is long, not inline" });
+
+		const std::string expected = "Hello Hello, World! This string is long, not inline";
+		REQUIRE(machine.vmcall("test", str, vec) == int64_t(expected.size()));
+		REQUIRE(str->to_string(machine) == expected);
+		REQUIRE(vec->to_string_vector(machine) == std::vector<std::string>{
+			"Hel", "World!World!",
+			"This string is long, not inlineThis string is long, not inline",
+			"0123456789abcdefghijkl", "0123456789abcdefghijklm" });
+		REQUIRE(vec->at(machine, 0).is_long());
+		REQUIRE(!vec->at(machine, 3).is_long());
+		REQUIRE(vec->at(machine, 4).is_long());
+	}
+	REQUIRE(live() == live_allocs);
 }
 
 TEST_CASE("Guest std::hash matches libstdc++", "[Native]")

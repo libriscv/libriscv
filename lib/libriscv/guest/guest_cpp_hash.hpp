@@ -115,27 +115,31 @@ struct GuestStdHash
 
 // std::hash<std::string> is not a "fast" hash, and so libstdc++ stores the
 // hash code of every key in the node it belongs to.
-template <int W>
-struct GuestStdHash<W, GuestStdString<W>>
+template <int W, typename String>
+struct GuestStdStringHash
 {
 	using gaddr_t = riscv::address_type<W>;
 	using machine_t = riscv::Machine<W>;
 	static constexpr bool cache_hash_code = true;
 
-	static gaddr_t hash(const machine_t& machine, const GuestStdString<W>& key) {
+	static gaddr_t hash(const machine_t& machine, const String& key) {
 		const auto view = key.to_view(machine);
 		return GuestStdHashBytes<W>::hash(view.data(), view.size());
 	}
 	static gaddr_t hash(const machine_t&, std::string_view key) {
 		return GuestStdHashBytes<W>::hash(key.data(), key.size());
 	}
-	static bool equals(const machine_t& machine, const GuestStdString<W>& a, const GuestStdString<W>& b) {
+	static bool equals(const machine_t& machine, const String& a, const String& b) {
 		return a.to_view(machine) == b.to_view(machine);
 	}
-	static bool equals(const machine_t& machine, const GuestStdString<W>& a, std::string_view b) {
+	static bool equals(const machine_t& machine, const String& a, std::string_view b) {
 		return a.to_view(machine) == b;
 	}
 };
+template <int W>
+struct GuestStdHash<W, GuestLibstdcppString<W>> : GuestStdStringHash<W, GuestLibstdcppString<W>> {};
+template <int W, bool Alternate>
+struct GuestStdHash<W, GuestLibcppString<W, Alternate>> : GuestStdStringHash<W, GuestLibcppString<W, Alternate>> {};
 
 // The bucket counts used by libstdc++'s _Prime_rehash_policy. The list is
 // truncated: beyond the last entry we simply stop growing the bucket array.

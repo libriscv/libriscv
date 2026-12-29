@@ -24,6 +24,8 @@
 #cmakedefine RISCV_LIBTCC
 #cmakedefine RISCV_ASMJIT
 #cmakedefine RISCV_DYNCALL_PC
+#cmakedefine RISCV_GUEST_STRING_LIBCPP
+#cmakedefine RISCV_GUEST_STRING_LIBCPP_ALT
 
 /*
  * Version information.
