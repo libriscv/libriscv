@@ -15,7 +15,11 @@ In order for libriscv to operate as a proper sandbox, one must adhere to these s
   - For the C API the strict_sandbox mode should be enabled, which disables files and sockets.
 - Disable paging for strict memory limits and less surface, as paging can inflate memory totals
 	- Running out of memory is harmless in some cases (games) and problematic in others (live services)
+- Build with masked address spaces for a homogenous fixed size memory (also requires paging disabled)
+	- This avoids pessimized memory operations (bounds-checks and speculation safety barriers)
+	- Works on every compiler, and all platforms
 - When instantiating a machine, make sure the max memory limit is suitably low.
+	- Use a power of two when masked address space is enabled, eg. 64mb
 - When initializing a program or calling a function, use a low instruction limit.
 - Disable automatic printing to stdout using `machine.set_printer()`.
 - Handle unknown system calls (which by default prints to stdout) with an empty callback.

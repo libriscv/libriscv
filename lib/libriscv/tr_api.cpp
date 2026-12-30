@@ -295,7 +295,7 @@ static inline uint32_t do_unzip32(uint32_t x) {
 	return lo | (hi << 16);
 }
 
-#ifdef __HAVE_BUILTIN_SPECULATION_SAFE_VALUE
+#ifdef __HAVE_SPECULATION_SAFE_VALUE
 #define SPECSAFE(x) __builtin_speculation_safe_value(x)
 #else
 #define SPECSAFE(x) (x)

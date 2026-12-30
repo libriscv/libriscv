@@ -564,7 +564,7 @@ namespace riscv
 #define RISCV_NOINLINE      __declspec(noinline)
 #endif
 
-#ifdef __HAVE_BUILTIN_SPECULATION_SAFE_VALUE
+#ifdef __HAVE_SPECULATION_SAFE_VALUE
 #define RISCV_SPECSAFE(x) __builtin_speculation_safe_value(x)
 #else
 #define RISCV_SPECSAFE(x) (x)
