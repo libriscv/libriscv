@@ -175,23 +175,19 @@ void Machine<W>::setup_posix_threads()
 	// clone
 	this->install_syscall_handler(220,
 	[] (Machine<W>& machine) {
-		/* int clone(int (*fn)(void *arg), void *child_stack, int flags, void *arg,
-					 void *parent_tidptr, void *tls, void *child_tidptr) */
+		/* long clone(unsigned long flags, void *child_stack, int *parent_tidptr,
+					 unsigned long tls, int *child_tidptr) */
 		const int  flags = machine.template sysarg<int> (0);
 		const auto stack = machine.template sysarg<address_type<W>> (1);
-#ifdef THREADS_DEBUG
-		const auto  func = machine.template sysarg<address_type<W>> (2);
-		const auto  args = machine.template sysarg<address_type<W>> (3);
-#endif
-		const auto  ptid = machine.template sysarg<address_type<W>> (4);
-		const auto   tls = machine.template sysarg<address_type<W>> (5);
-		const auto  ctid = machine.template sysarg<address_type<W>> (6);
+		const auto  ptid = machine.template sysarg<address_type<W>> (2);
+		const auto   tls = machine.template sysarg<address_type<W>> (3);
+		const auto  ctid = machine.template sysarg<address_type<W>> (4);
 		auto* parent = machine.threads().get_thread();
 		auto* thread = machine.threads().create(flags, ctid, ptid, stack, tls, 0, 0);
 		THPRINT(machine,
-			">>> clone(func=0x%lX, stack=0x%lX, flags=%x, args=0x%lX,"
+			">>> clone(stack=0x%lX, flags=%x,"
 				" parent=%p, ctid=0x%lX ptid=0x%lX, tls=0x%lX) = %d\n",
-				(long)func, (long)stack, flags, (long)args, parent,
+				(long)stack, flags, parent,
 				(long)ctid, (long)ptid, (long)tls, thread->tid);
 		// store return value for parent: child TID
 		parent->suspend(thread->tid);
