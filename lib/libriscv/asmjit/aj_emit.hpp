@@ -508,6 +508,12 @@ namespace riscv
 		}
 	}
 
+	/// @brief True for the STOP instruction, which ends the simulation normally at the next PC
+	inline bool aj_is_stop(rv32i_instruction i) noexcept
+	{
+		return i.whole == RV32_INSTR_STOP;
+	}
+
 	/// @brief True if the instruction can be emitted by the asmjit backend.
 	/// Anything that is false terminates the region.
 	/// @details This predicate is shared between region discovery and emission,
@@ -551,10 +557,10 @@ namespace riscv
 			return aj_handler_classify<W>(i) != AjHandler::kNone;
 		case RV32I_SYSTEM:
 			// Zawrs may return immediately, and libriscv does, so WRS.NTO and
-			// WRS.STO are no-ops. The rest of funct3 0 -- ECALL, EBREAK, WFI,
-			// STOP -- ends the region.
+			// WRS.STO are no-ops. STOP is a native exit. The rest of funct3 0
+			// -- ECALL, EBREAK, WFI -- ends the region.
 			if (i.Itype.funct3 == 0x0)
-				return i.Itype.imm == 0x00D || i.Itype.imm == 0x01D;
+				return i.Itype.imm == 0x00D || i.Itype.imm == 0x01D || aj_is_stop(i);
 			// Zimop writes zero to rd, which is one instruction.
 			if (i.Itype.funct3 == 0x4)
 				return aj_zimop_wellformed(i);

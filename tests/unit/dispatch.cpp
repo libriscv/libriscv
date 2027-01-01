@@ -278,3 +278,104 @@ TEST_CASE("A breakpoint after a 4-byte instruction in a compressed block", "[Dis
 	REQUIRE(state.seen_pc == breakpoint);
 	REQUIRE(machine.cpu.reg(REG_ARG0) == 1001);
 }
+
+TEST_CASE("STOP ends the simulation at the next PC", "[Dispatch]")
+{
+	const auto binary = build_asm(
+		// Two ways to a STOP: fall through, or branch to a shared one
+		"	beqz a0, 1f\n"
+		"	addi a1, a1, 1\n"
+		"1:	addi a1, a1, 2\n"
+		"	.word 0x7ff00073\n"
+		// Only a STOP comes before this function
+		".global after_stop\n"
+		"after_stop:\n"
+		"	addi a1, a1, 16\n"
+		"	.word 0x7ff00073\n"
+		// A STOP below a call does not return to the caller
+		".global caller\n"
+		"caller:\n"
+		"	jal ra, callee\n"
+		"	addi a1, a1, 32\n"
+		"	.word 0x7ff00073\n"
+		"callee:\n"
+		"	addi a1, a1, 64\n"
+		"	.word 0x7ff00073\n"
+		".global callee_end\n"
+		"callee_end:\n"
+		"	nop\n"
+		// The STOP is on one side of a branch, a loop on the other
+		".global loop\n"
+		"loop:\n"
+		"	addi a1, a1, 1\n"
+		"	bne a1, a0, loop\n"
+		"	.word 0x7ff00073\n"
+		"	nop\n");
+
+	for (bool translated : {false, true}) {
+		if (translated && !translated_backends) continue;
+		CAPTURE(translated);
+		Machine<RISCV64> machine(binary, make_options(translated));
+		const auto start = machine.address_of("_start");
+		const auto run = [&] (uint64_t pc, uint64_t a0, uint64_t max = 10'000) {
+			machine.cpu.reg(REG_ARG0) = a0;
+			machine.cpu.reg(REG_ARG1) = 0;
+			return machine.simulate_with<false>(max, 0u, pc);
+		};
+
+		REQUIRE(run(start, 0));
+		REQUIRE(machine.cpu.reg(REG_ARG1) == 2);
+		REQUIRE(machine.instruction_counter() == 3);
+		REQUIRE(machine.cpu.pc() == machine.address_of("after_stop"));
+		REQUIRE(!machine.instruction_limit_reached());
+
+		REQUIRE(run(start, 1));
+		REQUIRE(machine.cpu.reg(REG_ARG1) == 3);
+		REQUIRE(machine.instruction_counter() == 4);
+
+		// Resume right after the STOP
+		REQUIRE(machine.resume<false>(10'000));
+		REQUIRE(machine.cpu.reg(REG_ARG1) == 3 + 16);
+		REQUIRE(machine.instruction_counter() == 6);
+		REQUIRE(machine.cpu.pc() == machine.address_of("caller"));
+
+		REQUIRE(run(machine.address_of("caller"), 0));
+		REQUIRE(machine.cpu.reg(REG_ARG1) == 64);
+		REQUIRE(machine.instruction_counter() == 3);
+		REQUIRE(machine.cpu.pc() == machine.address_of("callee_end"));
+
+		const auto loop = machine.address_of("loop");
+		REQUIRE(run(loop, 50));
+		REQUIRE(machine.instruction_counter() == 101);
+		REQUIRE(machine.cpu.pc() == loop + 12);
+		// The instruction limit is not a normal stop
+		REQUIRE(!run(loop, 5000, 1000));
+		REQUIRE(machine.instruction_limit_reached());
+		REQUIRE(machine.cpu.reg(REG_ARG1) < 5000);
+
+		// A call from the host ends in a STOP either way
+		REQUIRE(machine.vmcall<10'000>("after_stop", 7, 1) == 7);
+		REQUIRE(machine.cpu.reg(REG_ARG1) == 17);
+	}
+}
+
+#ifdef RISCV_ASMJIT
+TEST_CASE("asmjit enters the function after a STOP", "[Dispatch]")
+{
+	const auto binary = build_asm(
+		"	li a0, 1\n"
+		"	.word 0x7ff00073\n"
+		"	li a0, 2\n"   // no symbol, and nothing refers to it
+		"	.word 0x7ff00073\n");
+	Machine<RISCV64> machine(binary, make_options(true));
+	const auto start = machine.address_of("_start");
+	auto& exec = machine.cpu.current_execute_segment();
+	const auto bytecode_at = [&] (uint64_t pc) {
+		return exec.decoder_cache()[pc / DecoderData<RISCV64>::DIVISOR].get_bytecode();
+	};
+	REQUIRE(bytecode_at(start) == RV32I_BC_ASMJIT);
+	REQUIRE(bytecode_at(start + 8) == RV32I_BC_ASMJIT);
+	// A STOP is emitted inside of its region, but is not an entry
+	REQUIRE(bytecode_at(start + 4) == RV32I_BC_STOP);
+}
+#endif

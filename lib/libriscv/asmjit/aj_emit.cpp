@@ -419,6 +419,13 @@ struct AjEmitter
 		uc.load(exit_pc, mem_ptr(st, off_pc()));
 		uc.j(exit_tail);
 	}
+	// STOP: set max counter to zero and exit, stopping normally
+	void emit_stop(address_t next_pc, uint32_t pend) {
+		Gp stopped = uc.new_gp64("stopped");
+		uc.mov(stopped, Imm(0));
+		uc.store(mem_ptr(st, off_max()), stopped);
+		emit_exit(next_pc, pend);
+	}
 	void emit_exit_tail() {
 		if (!has_exit) return;
 		uc.bind(exit_tail);
@@ -2155,7 +2162,10 @@ struct AjEmitter
 				break;
 
 			case RV32I_SYSTEM:
-				if (i.Itype.funct3 == 0x4) {
+				if (aj_is_stop(i)) {
+					emit_stop(next, pending);
+					fallthrough_pc = 0;
+				} else if (i.Itype.funct3 == 0x4) {
 					// Zimop: MOP writes zero to rd.
 					if (i.Itype.rd != 0)
 						uc.mov(def(i.Itype.rd), Imm(0));

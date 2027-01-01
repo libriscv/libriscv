@@ -29,6 +29,7 @@ namespace riscv
 	{
 		using address_t = address_type<W>;
 
+		const uint8_t* seg;
 		address_t begin, end;
 		std::vector<bool> valid_start;
 		std::set<address_t> entries;
@@ -44,12 +45,14 @@ namespace riscv
 			return aj_is_emittable<W>(d) && blocked.count(pc) == 0;
 		}
 		void consider_entry(address_t pc) {
-			if (is_instruction(pc) && blocked.count(pc) == 0) entries.insert(pc);
+			if (is_instruction(pc) && blocked.count(pc) == 0
+				&& !aj_is_stop(aj_decode<W>(seg, pc, end).instr))
+				entries.insert(pc);
 		}
 
-		AjSegmentMap(const uint8_t* seg, address_t b, address_t e,
+		AjSegmentMap(const uint8_t* s, address_t b, address_t e,
 			const std::set<address_t>& blk)
-			: begin(b), end(e), valid_start((e - b + 1) / 2, false), blocked(blk)
+			: seg(s), begin(b), end(e), valid_start((e - b + 1) / 2, false), blocked(blk)
 		{
 			std::vector<address_t> candidates;
 			for (address_t pc = begin; pc + 2 <= end; )
@@ -77,6 +80,10 @@ namespace riscv
 						break;
 					case RV32I_JALR:
 						candidates.push_back(pc + d.length);
+						break;
+					case RV32I_SYSTEM:
+						if (aj_is_stop(d.instr))
+							candidates.push_back(pc + d.length);
 						break;
 					default:
 						break;
@@ -133,6 +140,13 @@ namespace riscv
 			work.pop_back();
 			if (!map.is_instruction(pc) || seen.count(pc))
 				continue;
+			const auto d = aj_decode<W>(seg, pc, map.end);
+			if (aj_is_stop(d.instr)) {
+				// Never an entry, so each region that reaches it has its own.
+				if (map.is_emittable_at(pc, d))
+					seen.insert(pc);
+				continue;
+			}
 			if (claimed.count(pc)) {
 				exits.push_back(pc);   // emitted by an earlier region: a region exit
 				continue;
@@ -141,7 +155,6 @@ namespace riscv
 				exits.push_back(pc);   // capped: anything left over becomes a region exit
 				continue;
 			}
-			const auto d = aj_decode<W>(seg, pc, map.end);
 			if (!map.is_emittable_at(pc, d))
 				continue;
 			seen.insert(pc);
