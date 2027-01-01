@@ -286,6 +286,7 @@ static void add_mman_syscalls()
 			case 10: // MADV_DONTFORK
 			case 11: // MADV_DOFORK
 			case 12: // MADV_MERGEABLE
+			case 14: // MADV_HUGEPAGE
 			case 15: // MADV_NOHUGEPAGE
 			case 18: // MADV_WIPEONFORK
 				machine.set_result(0);
