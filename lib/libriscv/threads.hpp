@@ -264,7 +264,7 @@ inline bool Thread<W>::exit()
 			"Clearing thread value for tid=%d at 0x%lX\n",
 				this->tid, (long)this->clear_tid);
 		threading.machine.memory.
-			template write<address_type<W>> (this->clear_tid, 0);
+			template write<uint32_t> (this->clear_tid, 0);
 	}
 	// Delete this thread (except main thread)
 	if (tid != MAIN_THREAD_TID) {
