@@ -59,6 +59,9 @@ add_unit_test(fptest   fp_testsuite.cpp)
 add_unit_test(fp_determinism fp_determinism.cpp) # results must not depend on the host
 add_unit_test(last_instruction last_instruction.cpp) # two-byte instruction at the end
 add_unit_test(micro    micro.cpp)
+if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+add_unit_test(madvise_file_backing madvise_file_backing.cpp)
+endif()
 if (RISCV_VIRTUAL_PAGING)
 add_unit_test(memtrap  memory_trap.cpp)
 endif()
