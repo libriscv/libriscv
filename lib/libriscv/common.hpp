@@ -190,6 +190,9 @@ namespace riscv
 		/// only the decoder cache is modified, preserving the original machine code.
 		bool libc_fastpath = false;
 
+		/// @brief Size of the dyncall table used for direct dyncall host calls
+		unsigned dyncall_table_size = 0;
+
 #ifdef RISCV_BINARY_TRANSLATION
 		/// @brief Enable the binary translator.
 		bool translate_enabled = true;

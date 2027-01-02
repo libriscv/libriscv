@@ -52,5 +52,7 @@ namespace riscv {
 		int (*ctzl) (uint64_t);
 		int (*cpop) (uint32_t);
 		int (*cpopl) (uint64_t);
+		const typename Machine<W>::dyncall_function_t* const* dyncalls;
+		void (*rethrow)(CPU<W>&);
 	};
 }

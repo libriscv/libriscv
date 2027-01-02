@@ -1232,6 +1232,9 @@ struct AjEmitter
 	{
 		auto& machine = cpu.machine();
 		machine.set_instruction_counter(st->counter);
+#ifdef __GNUC__
+		asm volatile("" : : : "memory");
+#endif
 		machine.set_max_instructions(st->max_counter);
 		cpu.registers().pc = pc;
 		try {
@@ -1245,8 +1248,75 @@ struct AjEmitter
 			return 1;
 		}
 		st->counter = machine.instruction_counter();
+#ifdef __GNUC__
+		asm volatile("" : : : "memory");
+#endif
 		st->max_counter = machine.max_instructions();
 		return 0;
+	}
+
+	void load_dyncall_outputs(rv32i_instruction i)
+	{
+		for (unsigned r = 10; r < 10 + Dyncall::outputs(i.whole); r++)
+			if (readset[r]) uc.load(vreg[r], reg_mem(r));
+		if (Dyncall::floats(i.whole))
+			for (unsigned r = REG_FA0; r < REG_FA0 + FP_OUTPUTS; r++)
+				if (fp_readset[r]) uc.v_loadu64_u64(fvreg[r], freg_mem(r));
+	}
+
+	void emit_dyncall_table_call(address_t pc, rv32i_instruction i)
+	{
+		const bool counting = !info.ignore_instruction_limit;
+		Gp maxc;
+		if (counting) {
+			maxc = uc.new_gp64("dyncall_max");
+			uc.store(mem_ptr(cpu, info.counter_offset), counter);
+			uc.load(maxc, mem_ptr(st, off_max()));
+			uc.store(mem_ptr(cpu, info.max_offset), maxc);
+		}
+		Gp at = new_ireg("dyncall_pc");
+		uc.mov(at, rvimm(pc));
+		uc.store(mem_ptr(cpu, info.pc_offset), at);
+
+		Gp function = uc.new_gp_ptr("dyncall_fn");
+		uc.mov(function, Imm(info.dyncall_table));
+		uc.load(function, mem_ptr(function));
+		uc.load(function, mem_ptr(function, int32_t(i.Itype.imm * sizeof(void*))));
+		Gp machine = cpu;
+		if (info.machine_offset != 0) {
+			machine = uc.new_gp_ptr("dyncall_machine");
+			uc.add(machine, cpu, Imm(info.machine_offset));
+		}
+		Gp fault = uc.new_gp32("dyncall_fault");
+		InvokeNode* node;
+		cc.invoke(Out(node), function, FuncSignature::build<uint32_t, void*, uint32_t>());
+		node->set_arg(0, machine);
+		node->set_arg(1, Imm(uint32_t(i.Itype.imm)));
+		node->set_ret(0, fault);
+		load_dyncall_outputs(i);
+
+		Label raised = uc.new_label();
+		uc.j(raised, test_nz(fault));
+		deferred.push_back([=, this, pend = pending - 1] {
+			uc.bind(raised);
+			Gp zero = uc.new_gp64("dyncall_stop");
+			uc.mov(zero, Imm(0));
+			uc.store(mem_ptr(st, off_max()), zero);
+			uc.store(mem_ptr(cpu, info.max_offset), zero);
+			emit_exit(pc, pend);
+		});
+		if (counting) {
+			// The function may have added a penalty, changed the limit or stopped the machine
+			uc.load(counter, mem_ptr(cpu, info.counter_offset));
+			uc.load(maxc, mem_ptr(cpu, info.max_offset));
+			uc.store(mem_ptr(st, off_max()), maxc);
+			Label limit = uc.new_label();
+			uc.j(limit, ucmp_ge(counter, maxc));
+			deferred.push_back([=, this, pend = pending] {
+				uc.bind(limit);
+				emit_exit(pc + 4, pend);
+			});
+		}
 	}
 
 	void emit_dyncall(address_t pc, rv32i_instruction i)
@@ -1254,9 +1324,17 @@ struct AjEmitter
 		const unsigned args = std::max(Dyncall::inputs(i.whole), Dyncall::outputs(i.whole));
 		for (unsigned r = 10; r < 10 + args; r++)
 			if (writeset[r]) uc.store(reg_mem(r), vreg[r]);
+		// The handler may call back into the guest, and preempt() starts that
+		// call's stack at SP. A dyncall in a function with a frame is not
+		// behind a guest call that would have written it back.
+		if (writeset[REG_SP]) uc.store(reg_mem(REG_SP), vreg[REG_SP]);
 		if (Dyncall::floats(i.whole))
 			for (unsigned r = REG_FA0; r < REG_FA0 + FP_INPUTS; r++)
 				if (fp_writeset[r]) uc.v_storeu64_u64(freg_mem(r), fvreg[r]);
+		if (i.Itype.imm < info.dyncall_table_size) {
+			emit_dyncall_table_call(pc, i);
+			return;
+		}
 		if (!info.ignore_instruction_limit)
 			uc.store(mem_ptr(st, off_counter()), counter);
 		const auto handler = uint64_t(uintptr_t(CPU<W>::decode(i).handler));
@@ -1276,11 +1354,7 @@ struct AjEmitter
 		node->set_arg(2, Imm(i.whole));
 		node->set_arg(3, rvimm(pc));
 		node->set_arg(4, Imm(handler));
-		for (unsigned r = 10; r < 10 + Dyncall::outputs(i.whole); r++)
-			if (readset[r]) uc.load(vreg[r], reg_mem(r));
-		if (Dyncall::floats(i.whole))
-			for (unsigned r = REG_FA0; r < REG_FA0 + FP_OUTPUTS; r++)
-				if (fp_readset[r]) uc.v_loadu64_u64(fvreg[r], freg_mem(r));
+		load_dyncall_outputs(i);
 		if (info.ignore_instruction_limit) {
 			emit_fault_check(pc, pending - 1);
 		} else {

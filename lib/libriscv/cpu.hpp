@@ -106,6 +106,8 @@ namespace riscv
 		void execute(format_t);
 		// Directly execute a function by its handler, or if the handler is 0, resolve the handler then execute
 		void execute(uint8_t& handler_idx, uint32_t instr);
+		void execute_dyncall(uint8_t& handler_idx, uint32_t instr);
+		[[noreturn]] void rethrow_dyncall();
 		// Read the next instruction bits
 		format_t read_next_instruction() const;
 		// Internal preempt() implementation that executes and restores old registers

@@ -373,6 +373,83 @@ TEST_CASE("Dyncall outputs the handler leaves alone keep their guest values", "[
 }
 
 namespace {
+struct StackState {
+	address_type<RISCV64> callback = 0;
+	std::vector<uint64_t> seen;
+};
+const Instruction<RISCV64> stack_handler {
+	[](CPU<RISCV64>& cpu, rv32i_instruction) {
+		auto& state = *cpu.machine().get_userdata<StackState>();
+		state.seen.push_back(cpu.reg(REG_SP));
+		cpu.machine().preempt(10000u, state.callback);
+	},
+	[](char* buffer, size_t len, const CPU<RISCV64>&, rv32i_instruction) {
+		return snprintf(buffer, len, "Stack dyncall");
+	}
+};
+}
+
+TEST_CASE("A dyncall that calls back leaves its caller's frame alone", "[Dyncall]") {
+	const auto previous = CPU<RISCV64>::on_unimplemented_instruction;
+	struct Restore {
+		decltype(previous) callback;
+		~Restore() { CPU<RISCV64>::on_unimplemented_instruction = callback; }
+	} restore{previous};
+	CPU<RISCV64>::on_unimplemented_instruction = [](rv32i_instruction i) -> const Instruction<RISCV64>& {
+		if (Dyncall::valid(i.whole) && i.Itype.imm == 900) return stack_handler;
+		return CPU<RISCV64>::get_unimplemented_instruction();
+	};
+	// The frame is made and used in the same block as the dyncall, with no
+	// guest call between, and the callback writes below the SP it is given.
+	const std::string word = std::to_string(Dyncall::encode(900, 0, 0, false));
+	const std::string body = "jal work\n.word 0x7ff00073\n.global work\nwork:\n"
+		"li t0, 5\n1:\naddi sp, sp, -64\nsd t0, 0(sp)\nsd t0, 40(sp)\n"
+		".word " + word + "\n"
+		"ld a2, 0(sp)\nld a3, 40(sp)\nadd a4, a4, a2\nadd a5, a5, a3\n"
+		"addi sp, sp, 64\naddi t0, t0, -1\nbnez t0, 1b\nret\n"
+		".global callback\ncallback:\naddi sp, sp, -64\nli t1, -1\n"
+		"sd t1, 0(sp)\nsd t1, 8(sp)\nsd t1, 16(sp)\nsd t1, 24(sp)\n"
+		"sd t1, 32(sp)\nsd t1, 40(sp)\nsd t1, 48(sp)\nsd t1, 56(sp)\n"
+		"addi sp, sp, 64\nret\n";
+	std::string source = "__attribute__((naked)) void _start(void) { __asm__ volatile(\"";
+	for (char c : body) source += c == '\n' ? "\\n" : std::string(1, c);
+	source += "\"); }";
+	const char* cc = getenv("RVVCC");
+	setenv("RCC", cc ? cc : "riscv64-linux-gnu-gcc-14", 1);
+	const auto binary = build_and_load(source,
+		"-nostdlib -static -march=rv64g -mabi=lp64d -Wl,-e,_start", false);
+
+	for (bool translated : {false, true}) {
+#if !defined(RISCV_ASMJIT) && !defined(RISCV_BINARY_TRANSLATION)
+		if (translated) continue;
+#endif
+		MachineOptions<RISCV64> options;
+		options.memory_max = 8u << 20;
+		options.use_shared_execute_segments = false;
+#ifdef RISCV_BINARY_TRANSLATION
+		options.translate_enabled = translated;
+		options.translation_cache = false;
+		options.translate_enable_embedded = false;
+#endif
+#ifdef RISCV_ASMJIT
+		options.asmjit_enabled = translated;
+#endif
+		Machine<RISCV64> machine(binary, options);
+		StackState state;
+		state.callback = machine.address_of("callback");
+		REQUIRE(state.callback != 0);
+		machine.set_userdata(&state);
+		const uint64_t sp = machine.cpu.reg(REG_SP);
+		machine.simulate(100000);
+		CAPTURE(translated);
+		REQUIRE(state.seen == std::vector<uint64_t>(5, sp - 64));
+		REQUIRE(machine.cpu.reg(REG_ARG4) == 15);
+		REQUIRE(machine.cpu.reg(REG_ARG5) == 15);
+		REQUIRE(machine.cpu.reg(REG_SP) == sp);
+	}
+}
+
+namespace {
 const Instruction<RISCV64> pc_handler {
 	[](CPU<RISCV64>& cpu, rv32i_instruction) {
 		auto& state = *cpu.machine().get_userdata<PassState>();
@@ -455,6 +532,299 @@ TEST_CASE("A raising dyncall names its own instruction", "[Dyncall]") {
 				REQUIRE(data == site);
 				REQUIRE(machine.cpu.pc() == site);
 			}
+		}
+	}
+}
+
+TEST_CASE("A float result replaces the whole register", "[Dyncall]") {
+	Machine<RISCV64> machine { std::string_view{}, {} };
+	auto& fa0 = machine.cpu.registers().getfl(REG_FA0);
+	auto& fa1 = machine.cpu.registers().getfl(REG_FA0 + 1);
+	const uint32_t upper = riscv::nanboxing ? ~0u : 0u;
+	for (const float value : {1.5f, -0.0f, -2.25f}) {
+		fa0.load_u64(0x123456789ABCDEF0ull);
+		fa1.load_u64(0x123456789ABCDEF0ull);
+		machine.set_result(value, 7, -value);
+		REQUIRE(uint64_t(fa0.i64) == (uint64_t(upper) << 32 | std::bit_cast<uint32_t>(value)));
+		REQUIRE(uint64_t(fa1.i64) == (uint64_t(upper) << 32 | std::bit_cast<uint32_t>(-value)));
+		REQUIRE(machine.cpu.reg(REG_ARG0) == 7);
+	}
+	machine.set_result(-2.5);
+	REQUIRE(fa0.f64 == -2.5);
+}
+
+#ifdef RISCV_ASMJIT
+namespace {
+// Host functions in the table of Machine::set_dyncall_table(). Index 950 is past its end.
+struct TableState {
+	unsigned calls = 0, fallbacks = 0, throw_at = ~0u, stop_at = ~0u, penalize_at = ~0u;
+	uint64_t callback = 0;
+	std::vector<uint64_t> pcs, counters;
+};
+uint32_t table_function(Machine<RISCV64>& m, uint32_t index) noexcept
+{
+	auto& state = *m.get_userdata<TableState>();
+	try {
+		const unsigned call = state.calls++;
+		state.pcs.push_back(m.cpu.pc());
+		state.counters.push_back(m.instruction_counter());
+		if (call == state.throw_at) throw MachineException(ILLEGAL_OPERATION, "table", index);
+		if (call == state.stop_at) m.stop();
+		if (call == state.penalize_at) m.penalize(1000);
+		if (state.callback) m.preempt(100000ull, state.callback);
+		m.cpu.reg(REG_ARG0) += m.cpu.reg(REG_ARG1) + index;
+		m.cpu.registers().getfl(REG_FA0).set_double(m.cpu.registers().getfl(REG_FA0).f64 + 0.5);
+		return 0;
+	} catch (...) {
+		m.cpu.set_current_exception(std::current_exception());
+		return 1;
+	}
+}
+const Instruction<RISCV64> table_fallback {
+	[](CPU<RISCV64>& cpu, rv32i_instruction) { cpu.machine().get_userdata<TableState>()->fallbacks++; },
+	[](char* buffer, size_t len, const CPU<RISCV64>&, rv32i_instruction) {
+		return snprintf(buffer, len, "Table dyncall");
+	}
+};
+}
+
+TEST_CASE("Native code calls the dyncall table directly", "[Dyncall]") {
+	const auto previous = CPU<RISCV64>::on_unimplemented_instruction;
+	struct Restore {
+		decltype(previous) callback;
+		~Restore() { CPU<RISCV64>::on_unimplemented_instruction = callback; }
+	} restore{previous};
+	CPU<RISCV64>::on_unimplemented_instruction = [](rv32i_instruction i) -> const Instruction<RISCV64>& {
+		if (Dyncall::valid(i.whole)) return table_fallback;
+		return CPU<RISCV64>::get_unimplemented_instruction();
+	};
+	// Five rounds: one call through the table, and one with an index past its end. s1 and
+	// the frame have to survive both, also when the function calls back into the guest.
+	const std::string body = "li s0, 5\nli s1, 77\nli a0, 0\nfmv.d.x fa0, zero\n1:\n"
+		"addi sp, sp, -32\nsd s0, 8(sp)\nli a1, 2\n.global site\nsite:\n"
+		".word " + std::to_string(Dyncall::encode(7, 2, 1, true)) + "\n"
+		".word " + std::to_string(Dyncall::encode(950, 0, 0, false)) + "\n"
+		"ld s0, 8(sp)\naddi sp, sp, 32\naddi s0, s0, -1\nbnez s0, 1b\n.word 0x7ff00073\n"
+		".global callback\ncallback:\naddi sp, sp, -32\nli t1, -1\nsd t1, 8(sp)\nli a0, -1\n"
+		"li a1, -1\nfmv.d.x fa0, t1\naddi sp, sp, 32\nret\n";
+	std::string source = "__attribute__((naked)) void _start(void) { __asm__ volatile(\"";
+	for (char c : body) source += c == '\n' ? "\\n" : std::string(1, c);
+	source += "\"); }";
+	const char* cc = getenv("RVVCC");
+	setenv("RCC", cc ? cc : "riscv64-linux-gnu-gcc-14", 1);
+	const auto binary = build_and_load(source,
+		"-nostdlib -static -march=rv64g -mabi=lp64d -Wl,-e,_start", false);
+	const std::vector<Machine<RISCV64>::dyncall_function_t> table(8, table_function);
+
+	enum { PLAIN, CALLBACK, THROW, STOP, PENALTY, LIMIT, FORK };
+	for (bool inaccurate : {false, true})
+	for (bool unlimited : {false, true})
+	for (int scenario : {PLAIN, CALLBACK, THROW, STOP, PENALTY, LIMIT, FORK}) {
+		// (without an instruction limit, native code does not look at the counters)
+		if ((unlimited || inaccurate) && (scenario == STOP || scenario == PENALTY || scenario == LIMIT)) continue;
+		// (a fork needs pages of its own)
+		if (scenario == FORK && !riscv::virtual_paging_enabled) continue;
+		CAPTURE(inaccurate, unlimited, scenario);
+		MachineOptions<RISCV64> options;
+		options.memory_max = 32u << 20;   // (with the stack in the arena, or native code leaves at the first store)
+		options.use_shared_execute_segments = false;
+		options.use_memory_arena = scenario != FORK;
+#ifdef RISCV_BINARY_TRANSLATION
+		options.translate_enabled = false;
+		options.translate_enable_embedded = false;
+#endif
+		options.translate_ignore_instruction_limit = unlimited;
+		options.asmjit_enabled = true;
+		options.dyncall_table_size = table.size();
+		Machine<RISCV64> parent(binary, options);
+		REQUIRE(parent.cpu.current_execute_segment().is_asmjit_translated());
+		parent.set_dyncall_table(table.data(), table.size());
+		std::unique_ptr<Machine<RISCV64>> fork;
+		if (scenario == FORK) fork = std::make_unique<Machine<RISCV64>>(parent, options);
+		Machine<RISCV64>& machine = fork ? *fork : parent;
+
+		TableState state;
+		const uint64_t site = machine.address_of("site"), sp = machine.cpu.reg(REG_SP);
+		if (scenario == CALLBACK) state.callback = machine.address_of("callback");
+		if (scenario == THROW) state.throw_at = 2;
+		if (scenario == STOP) state.stop_at = 2;
+		if (scenario == PENALTY) state.penalize_at = 2;
+		if (scenario == LIMIT) state.penalize_at = 2;
+		machine.set_userdata(&state);
+
+		int exception = -1;
+		uint64_t data = 0;
+		bool stopped = false;
+		try {
+			if (inaccurate) {
+				machine.cpu.simulate_inaccurate(machine.cpu.pc());
+				stopped = true;
+			} else {
+				stopped = machine.simulate<false>(scenario == LIMIT ? 500 : 100000);
+			}
+		} catch (const MachineException& e) {
+			exception = e.type();
+			data = e.data();
+		}
+		CAPTURE(state.calls, state.fallbacks, stopped, exception, machine.cpu.pc() - site, machine.instruction_counter());
+		// Each call is made with its own address as the PC, and an up-to-date counter
+		for (auto pc : state.pcs) REQUIRE(pc == site);
+		const double fa0 = machine.cpu.registers().getfl(REG_FA0).f64;
+		switch (scenario) {
+		case PLAIN: case PENALTY: case FORK:
+			REQUIRE((stopped && exception == -1));
+			REQUIRE((state.calls == 5 && state.fallbacks == 5));
+			REQUIRE(machine.cpu.reg(REG_ARG0) == 5 * (2 + 7));
+			REQUIRE(fa0 == 2.5);
+			REQUIRE(machine.cpu.reg(REG_SP) == sp);
+			if (!unlimited && !inaccurate) {
+				REQUIRE(machine.instruction_counter() == 4 + 5 * 9 + 1 + (scenario == PENALTY ? 1000u : 0u));
+				for (unsigned i = 1; i < 5; i++)
+					REQUIRE(state.counters[i] - state.counters[i - 1] == 9 + (scenario == PENALTY && i == 3 ? 1000u : 0u));
+			}
+			break;
+		case CALLBACK:
+			REQUIRE((stopped && exception == -1));
+			REQUIRE((state.calls == 5 && state.fallbacks == 5));
+			REQUIRE(machine.cpu.reg(REG_ARG0) == 5 * (2 + 7));
+			REQUIRE(fa0 == 2.5);
+			REQUIRE(machine.cpu.reg(REG_SP) == sp);
+			break;
+		case THROW:
+			REQUIRE((exception == ILLEGAL_OPERATION && data == 7));
+			REQUIRE((state.calls == 3 && state.fallbacks == 2));
+			REQUIRE(machine.cpu.pc() == site);
+			REQUIRE(!machine.cpu.has_current_exception());
+			// Native code left its registers behind, as they were before the call
+			REQUIRE(machine.cpu.reg(REG_ARG0) == 2 * (2 + 7));
+			REQUIRE(machine.cpu.reg(9) == 77);
+			REQUIRE(machine.cpu.reg(REG_SP) == sp - 32);
+			break;
+		case STOP:
+			REQUIRE((stopped && exception == -1));
+			REQUIRE((state.calls == 3 && state.fallbacks == 2));
+			REQUIRE(machine.cpu.pc() == site + 4);
+			REQUIRE(machine.cpu.reg(REG_ARG0) == 3 * (2 + 7));
+			break;
+		case LIMIT:
+			REQUIRE((!stopped && exception == -1));
+			REQUIRE((state.calls == 3 && state.fallbacks == 2));
+			REQUIRE(machine.cpu.pc() == site + 4);
+			break;
+		}
+		REQUIRE(machine.cpu.reg(9) == 77);
+	}
+}
+#endif
+
+namespace {
+struct SharedTableState { unsigned calls = 0, fallbacks = 0, throw_at = ~0u, penalize_at = ~0u; };
+uint32_t shared_table_function(Machine<RISCV64>& m, uint32_t index) noexcept
+{
+	auto& state = *m.get_userdata<SharedTableState>();
+	try {
+		const unsigned call = state.calls++;
+		if (call == state.throw_at) throw MachineException(ILLEGAL_OPERATION, "table", index);
+		if (call == state.penalize_at) m.penalize(1ull << 40);
+		m.cpu.reg(REG_ARG0) += m.cpu.reg(REG_ARG1);
+		return 0;
+	} catch (...) {
+		m.cpu.set_current_exception(std::current_exception());
+		return 1;
+	}
+}
+const Instruction<RISCV64> shared_table_fallback {
+	[](CPU<RISCV64>& cpu, rv32i_instruction) { cpu.machine().get_userdata<SharedTableState>()->fallbacks++; },
+	[](char* buffer, size_t len, const CPU<RISCV64>&, rv32i_instruction) {
+		return snprintf(buffer, len, "Shared table dyncall");
+	}
+};
+}
+
+TEST_CASE("Every backend calls the dyncall table", "[Dyncall]") {
+	static const std::vector<Machine<RISCV64>::dyncall_function_t> table(8, shared_table_function);
+	struct Restore {
+		decltype(CPU<RISCV64>::on_unimplemented_instruction) callback = CPU<RISCV64>::on_unimplemented_instruction;
+		~Restore() {
+			CPU<RISCV64>::on_unimplemented_instruction = callback;
+			Machine<RISCV64>::set_dyncall_table(nullptr, 0);
+		}
+	} restore;
+	CPU<RISCV64>::on_unimplemented_instruction = [](rv32i_instruction i) -> const Instruction<RISCV64>& {
+		if (Dyncall::valid(i.whole)) return shared_table_fallback;
+		return CPU<RISCV64>::get_unimplemented_instruction();
+	};
+	Machine<RISCV64>::set_dyncall_table(table.data(), table.size());
+	// Index 7 is the last in the table, and 8 is past its end
+	const std::string body = "li s0, 5\nli a0, 0\n1:\nli a1, 2\n"
+		".word " + std::to_string(Dyncall::encode(7, 2, 1, false)) + "\n"
+		".word " + std::to_string(Dyncall::encode(8, 0, 0, false)) + "\n"
+		"addi s0, s0, -1\nbnez s0, 1b\n.word 0x7ff00073\n";
+	std::string source = "__attribute__((naked)) void _start(void) { __asm__ volatile(\"";
+	for (char c : body) source += c == '\n' ? "\\n" : std::string(1, c);
+	source += "\"); }";
+	const char* cc = getenv("RVVCC");
+	setenv("RCC", cc ? cc : "riscv64-linux-gnu-gcc-14", 1);
+	const auto binary = build_and_load(source,
+		"-nostdlib -static -march=rv64g -mabi=lp64d -Wl,-e,_start", false);
+
+	enum { INTERPRETER, TRANSLATED, TRANSLATED_REGCACHE, ASMJIT };
+	enum { PLAIN, THROW, PENALTY };
+	for (int backend : {INTERPRETER, TRANSLATED, TRANSLATED_REGCACHE, ASMJIT})
+	for (bool inaccurate : {false, true})
+	for (int scenario : {PLAIN, THROW, PENALTY}) {
+		const bool translated = backend == TRANSLATED || backend == TRANSLATED_REGCACHE;
+		if (translated && !binary_translation_enabled) continue;
+		if (inaccurate && scenario == PENALTY) continue;
+		CAPTURE(backend, inaccurate, scenario);
+		MachineOptions<RISCV64> options;
+		options.memory_max = 32u << 20;
+		options.use_shared_execute_segments = false;
+		options.dyncall_table_size = table.size();
+#ifdef RISCV_BINARY_TRANSLATION
+		options.translate_enabled = translated;
+		options.translate_enable_embedded = false;
+		options.translate_use_register_caching = backend == TRANSLATED_REGCACHE;
+#endif
+#ifdef RISCV_ASMJIT
+		options.asmjit_enabled = backend == ASMJIT;
+#else
+		if (backend == ASMJIT) continue;
+#endif
+		Machine<RISCV64> machine(binary, options);
+		if (translated) REQUIRE(machine.cpu.current_execute_segment().is_binary_translated());
+		SharedTableState state;
+		if (scenario == THROW) state.throw_at = 2;
+		if (scenario == PENALTY) state.penalize_at = 2;
+		machine.set_userdata(&state);
+
+		int exception = -1;
+		uint64_t data = 0;
+		bool stopped = false;
+		try {
+			if (inaccurate) {
+				machine.cpu.simulate_inaccurate(machine.cpu.pc());
+				stopped = true;
+			} else {
+				stopped = machine.simulate<false>(1ull << 39);
+			}
+		} catch (const MachineException& e) {
+			exception = e.type();
+			data = e.data();
+		}
+		if (scenario == PLAIN) {
+			REQUIRE((stopped && exception == -1));
+			REQUIRE((state.calls == 5 && state.fallbacks == 5));
+			REQUIRE(machine.cpu.reg(REG_ARG0) == 10);
+		} else if (scenario == THROW) {
+			REQUIRE((exception == ILLEGAL_OPERATION && data == 7));
+			REQUIRE((state.calls == 3 && state.fallbacks == 2));
+			REQUIRE(machine.cpu.reg(REG_ARG0) == 4);
+			REQUIRE(!machine.cpu.has_current_exception());
+		} else {
+			REQUIRE((!stopped && exception == -1));
+			REQUIRE((state.calls == 3 && state.fallbacks == 2));
+			REQUIRE(machine.cpu.reg(REG_ARG0) == 6);
 		}
 	}
 }

@@ -30,6 +30,7 @@ namespace riscv
 		bool is_libtcc;
 		bool trace_instructions;
 		bool ignore_instruction_limit;
+		unsigned dyncall_table_size;
 		bool use_shared_execute_segments;
 		bool use_register_caching;
 		bool use_automatic_nbit_address_space;

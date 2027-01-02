@@ -270,7 +270,7 @@ INSTRUCTION(RV32I_BC_DYNCALL, rv32i_dyncall) {
 	REGISTERS().pc = RECONSTRUCT_PC();
 #endif
 	counter.apply(MACHINE());
-	CPU().execute(DECODER().m_handler, DECODER().instr);
+	CPU().execute_dyncall(DECODER().m_handler, DECODER().instr);
 	counter.retrieve_counters(MACHINE());
 	if (UNLIKELY(counter.overflowed())) {
 		pc = RECONSTRUCT_PC() + 4;

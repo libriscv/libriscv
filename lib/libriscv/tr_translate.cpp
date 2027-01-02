@@ -351,6 +351,9 @@ static std::unordered_map<std::string, std::string> create_defines_for(const Mac
 	if (options.translate_ignore_instruction_limit) {
 		defines.emplace("RISCV_NO_INSTRUCTION_LIMIT", "1");
 	}
+	if (options.dyncall_table_size != 0) {
+		defines.emplace("RISCV_DYNCALL_TABLE", std::to_string(options.dyncall_table_size));
+	}
 	return defines;
 }
 
@@ -958,6 +961,7 @@ if constexpr (SCAN_FOR_GP) {
 				is_libtcc,
 				trace_instructions,
 				options.translate_ignore_instruction_limit,
+				options.dyncall_table_size,
 				options.use_shared_execute_segments,
 				options.translate_use_register_caching,
 				options.translate_automatic_nbit_address_space,
@@ -1696,6 +1700,8 @@ CallbackTable<W> create_bintr_callback_table(DecodedExecuteSegment<W>&)
 			return __builtin_popcountl(x);
 #endif
 		},
+		.dyncalls = &Machine<W>::dyncall_table_ref(),
+		.rethrow = [] (CPU<W>& cpu) { cpu.rethrow_dyncall(); },
 	};
 }
 

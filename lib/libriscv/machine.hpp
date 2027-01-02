@@ -437,6 +437,17 @@ namespace riscv
 		SignalAction<W>& sigaction(int sig) { return signals().get(sig); }
 		bool has_signals() const noexcept { return m_signals != nullptr; }
 
+		/// @brief A dyncall host function that dyncall instructions can call directly
+		using dyncall_function_t = uint32_t (*)(Machine&, uint32_t index) noexcept;
+
+		/// @brief Set dyncall host function table (bounded by asmjit_dyncall_table_size)
+		static void set_dyncall_table(const dyncall_function_t* table, unsigned size) noexcept {
+			m_dyncall_table = table;
+			m_dyncall_table_size = size;
+		}
+		static const auto& dyncall_table_ref() noexcept { return m_dyncall_table; }
+		static unsigned dyncall_table_size() noexcept { return m_dyncall_table_size; }
+
 		// Resets the machine to the initial state. It is, however, not a
 		// reliable way to reset complex machines with all kinds of features
 		// attached to it, and should almost never be used. It is recommended
@@ -484,6 +495,8 @@ namespace riscv
 		static void default_printer(const Machine&, const char*, size_t);
 		static long default_stdin(const Machine&, char*, size_t);
 		static uint64_t default_rdtime(const Machine&);
+		static inline const dyncall_function_t* m_dyncall_table = nullptr;
+		static inline unsigned m_dyncall_table_size = 0;
 	};
 
 #include "machine_inline.hpp"

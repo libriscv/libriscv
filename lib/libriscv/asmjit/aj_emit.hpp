@@ -67,6 +67,12 @@ namespace riscv
 		bool ignore_instruction_limit = false;
 		bool direct_calls = true;
 		unsigned direct_call_depth = 256;
+		unsigned dyncall_table_size = 0;
+		int32_t machine_offset  = 0;   ///< &machine - &cpu
+		int32_t pc_offset       = 0;   ///< &cpu.registers().pc - &cpu
+		int32_t counter_offset  = 0;   ///< &machine.m_counter - &cpu
+		int32_t max_offset      = 0;   ///< &machine.m_max_counter - &cpu
+		uint64_t dyncall_table  = 0;   ///< &Machine::m_dyncall_table, which is static
 		const AjCallbacks<W>* cb = nullptr;
 	};
 

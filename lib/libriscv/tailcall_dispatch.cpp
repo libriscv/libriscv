@@ -179,7 +179,7 @@ namespace riscv
 		cpu.registers().pc = RECONSTRUCT_PC();
 #endif
 		counter.apply(MACHINE());
-		cpu.execute(d->m_handler, d->instr);
+		cpu.execute_dyncall(d->m_handler, d->instr);
 		counter.retrieve_counters(MACHINE());
 		if (UNLIKELY(counter.overflowed()))
 			return RECONSTRUCT_PC() + 4;

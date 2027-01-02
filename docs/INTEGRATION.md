@@ -206,6 +206,9 @@ The Machine constructor has many options, and we will go through each one.
 > translate_automatic_nbit_address_space
 - When enabled, the native back-ends (binary translation and asmjit) mask guest addresses into the memory arena instead of bounds-checking them, the same translation a build-time N-bit encompassing arena gets. asmjit requires the arena to be a power of two, and declines otherwise (visible with verbose_loader). Masked accesses carry no bounds check, so translated code can write anywhere in the arena, the guest's own rodata included. Default: false
 
+> dyncall_table_size
+- Binary translation and asmjit call dyncalls with an index below this size from the table of `Machine::set_dyncall_table(table, size)`. The table is global. Part of the binary translation hash. Default: 0 (disabled)
+
 > cross_compile
 - A vector of cross-compilation methods. Each method is invoked during binary translation, as needed. If an output already exists, skip. A method can be to produce embeddable source files, while another method can be a cross-compiler invocation. Windows-compatible MinGW .dll's can be cross-compiled from Linux.
 

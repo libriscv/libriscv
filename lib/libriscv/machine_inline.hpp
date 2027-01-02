@@ -196,8 +196,13 @@ inline void Machine<W>::set_result(Args... args) noexcept {
 		}
 		else if constexpr (std::is_enum_v<Args>)
 			cpu.registers().get(REG_ARG0 + i++) = static_cast<int>(args);
-		else if constexpr (std::is_same_v<Args, float>)
-			cpu.registers().getfl(REG_FA0 + f++).set_float(args);
+		else if constexpr (std::is_same_v<Args, float>) {
+			auto& reg = cpu.registers().getfl(REG_FA0 + f++);
+			if constexpr (nanboxing)
+				reg.set_float(args);
+			else // writing 8 bytes here avoids a stall
+				reg.load_u64(*(uint32_t*)&args);
+		}
 		else if constexpr (std::is_same_v<Args, double>)
 			cpu.registers().getfl(REG_FA0 + f++).set_double(args);
 		else
@@ -331,3 +336,23 @@ MachineOptions<W>& Machine<W>::options()
 }
 
 #include "machine_vmcall.hpp"
+
+// Rethrow the exception that a function in the dyncall table left in the CPU
+template <int W>
+[[noreturn]] RISCV_NOINLINE inline void CPU<W>::rethrow_dyncall()
+{
+	const auto except = this->current_exception();
+	this->clear_current_exception();
+	std::rethrow_exception(except);
+}
+template <int W> RISCV_ALWAYS_INLINE
+inline void CPU<W>::execute_dyncall(uint8_t& handler_idx, uint32_t instr)
+{
+	const uint32_t idx = instr >> 20;
+	if (LIKELY(idx < Machine<W>::dyncall_table_size())) {
+		if (UNLIKELY(Machine<W>::dyncall_table_ref()[idx](machine(), idx)))
+			this->rethrow_dyncall();
+	} else {
+		this->execute(handler_idx, instr);
+	}
+}

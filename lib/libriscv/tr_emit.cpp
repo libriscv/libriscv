@@ -3566,15 +3566,22 @@ void Emitter<W>::emit()
 			const unsigned outputs = Dyncall::outputs(instr.whole);
 			for (unsigned i = 10; i < 10 + inputs; i++)
 				this->load_register(i);
+			// SP too: the handler may preempt(), which starts the new call's stack there
 			this->store_registers(this->dirty_registers()
-				& (Dyncall::arg_mask(inputs) | Dyncall::arg_mask(outputs)));
+				& (Dyncall::arg_mask(inputs) | Dyncall::arg_mask(outputs) | (1u << REG_SP)));
 #ifdef RISCV_DYNCALL_PC
 			code += "cpu->pc = " + PCRELS(0) + ";\n";
 #endif
 			if (!tinfo.ignore_instruction_limit) {
 				code += "INS_COUNTER(cpu) = ic; MAX_COUNTER(cpu) = max_ic;\n";
 			}
-			if (tinfo.is_libtcc && this->uses_register_caching()) {
+			if (instr.Itype.imm < tinfo.dyncall_table_size) {
+				this->invalidate_all_bounds_checks();
+				code += "if (UNLIKELY((*api.dyncalls)[" + std::to_string(instr.Itype.imm) + "](cpu, " + std::to_string(instr.Itype.imm) + "))) {\n";
+				this->store_registers(this->dirty_registers()
+					& ~(Dyncall::arg_mask(inputs) | Dyncall::arg_mask(outputs)));
+				code += tinfo.is_libtcc ? "  RETURN_VALUES(0, 0);\n}\n" : "  api.rethrow(cpu);\n}\n";
+			} else if (tinfo.is_libtcc && this->uses_register_caching()) {
 				// A raising handler exits, publish remaining cached registers
 				this->invalidate_all_bounds_checks();
 				const uintptr_t handler = (uintptr_t)CPU<W>::decode(instr).handler;

@@ -253,6 +253,14 @@ namespace riscv
 		info.ignore_instruction_limit = options.translate_ignore_instruction_limit;
 		info.direct_calls = options.asmjit_direct_calls;
 		info.direct_call_depth = options.asmjit_direct_call_depth;
+		info.dyncall_table_size = options.dyncall_table_size;
+		const auto& machine = cpu.machine();
+		const auto counters = const_cast<Machine<W>&>(machine).get_counters();
+		info.machine_offset = int32_t(uintptr_t(&machine) - cpu_addr);
+		info.pc_offset      = int32_t(uintptr_t(&cpu.registers().pc) - cpu_addr);
+		info.counter_offset = int32_t(uintptr_t(&counters.first) - cpu_addr);
+		info.max_offset     = int32_t(uintptr_t(&counters.second) - cpu_addr);
+		info.dyncall_table  = uintptr_t(&machine.dyncall_table_ref());
 		info.cb = &aj_callbacks<W>();
 		return info;
 	}

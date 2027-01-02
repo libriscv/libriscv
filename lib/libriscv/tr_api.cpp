@@ -418,6 +418,8 @@ static struct CallbackTable {
 	int (*ctzl) (uint64_t);
 	int (*cpop) (uint32_t);
 	int (*cpopl) (uint64_t);
+	unsigned (**const* dyncalls)(CPU*, uint32_t);
+	void (*rethrow)(CPU*);
 } api;
 #define ARENA_READ_BOUNDARY  (RISCV_ARENA_END - 0x1000)
 #define ARENA_WRITE_BOUNDARY (RISCV_ARENA_END - RISCV_ARENA_ROEND)

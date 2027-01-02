@@ -151,8 +151,10 @@ static RISCV_ALWAYS_INLINE inline uint32_t asm_call(AsmDispatchContext* ctx, Dec
 	bool next_block = false; // The next instruction begins a block
 	try {
 		switch (kind) {
-		case ASM_KIND_FUNCTION:
 		case ASM_KIND_DYNCALL:
+			cpu.execute_dyncall(entry->m_handler, entry->instr);
+			break;
+		case ASM_KIND_FUNCTION:
 			cpu.execute(entry->m_handler, entry->instr);
 			break;
 		case ASM_KIND_C_FUNCTION:
