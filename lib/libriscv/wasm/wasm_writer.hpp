@@ -80,7 +80,7 @@ namespace riscv::wasm
 			for (size_t i = 0; i < leb_bytes; i++, v >>= 7)
 				data[off + i] = (v & 0x7F) | ((i + 1 < leb_bytes) ? 0x80 : 0);
 		}
-		void call_indirect(uint32_t type) { u8(0x11); u32(type); u32(0); }
+		void call_indirect(uint32_t type, uint32_t table) { u8(0x11); u32(type); u32(table); }
 		void drop() { u8(0x1A); }
 		void select() { u8(0x1B); }
 

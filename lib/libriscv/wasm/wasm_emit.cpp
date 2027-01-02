@@ -36,6 +36,9 @@ struct WasmLayout
 	uint32_t fregs_off;   // f0
 	uint32_t arena_off;   // the arena pointer
 	uint32_t counter_off; // Machine::m_counter, followed by m_max_counter
+	int32_t  machine_off; // the machine itself
+	uint32_t dyncalls;    // the address of the pointer to the dyncall table
+	uint32_t dyncall_table_size;
 	bool fused_madd;      // relaxed_madd rounds once on this engine
 };
 
@@ -49,6 +52,7 @@ enum WasmImport : uint32_t {
 	IMP_STEP,     // uint64_t (CPU*, uint64_t pc, uint64_t ic): the next pc
 	IMP_FMA32,    // float (float, float, float): std::fma, as the handlers
 	IMP_FMA64,    // double (double, double, double)
+	IMP_RETHROW,  // void (CPU*): raise what a function in the dyncall table left behind
 	IMP_COUNT,
 	FN_LEAVE = IMP_COUNT, // Slot 0 of the module's table: return to the dispatch
 	FN_ENTER,             // The export: called by the dispatch
@@ -66,8 +70,15 @@ enum WasmType : uint32_t {
 	TYPE_STEP,
 	TYPE_FMA32,
 	TYPE_FMA64,
+	TYPE_RETHROW,
+	TYPE_DYNCALL, // Machine::dyncall_function_t
 	TYPE_COUNT
 };
+// The function table of the program, which C++ function pointers index, and the
+// module's own, which guest addresses are looked up in.
+enum WasmTable : uint32_t { TABLE_HOST, TABLE_MODULE };
+// The lookup array, and the guest addresses that it covers
+enum WasmGlobal : uint32_t { GLOBAL_LOOKUP, GLOBAL_BEGIN, GLOBAL_SIZE };
 
 // Leave loops after this many counted instructions so that V8, which cannot
 // replace a running Wasm function, enters optimized code on the next call.
@@ -139,6 +150,7 @@ struct WasmProgram
 		Flow flow = SEQUENTIAL;
 		address_t target = 0;
 		uint32_t function = 0;
+		uint32_t dyncall = 0; // The dyncall made here, itself or as all that a callee does
 
 		address_t next_pc() const noexcept { return pc + length; }
 	};
@@ -149,7 +161,7 @@ struct WasmProgram
 	address_t basepc = 0;
 	address_t endpc = 0;
 
-	WasmProgram(const TransBlocks<W>& discovered, Memory<W>& memory);
+	WasmProgram(const TransBlocks<W>& discovered, Memory<W>& memory, uint32_t dyncall_table_size);
 
 	// The index of the instruction at pc, or -1
 	int32_t find(address_t pc) const noexcept {
@@ -164,7 +176,7 @@ private:
 };
 
 template <int W>
-WasmProgram<W>::WasmProgram(const TransBlocks<W>& discovered, Memory<W>& memory)
+WasmProgram<W>::WasmProgram(const TransBlocks<W>& discovered, Memory<W>& memory, uint32_t dyncall_table_size)
 {
 	this->basepc = discovered.blocks.front().basepc;
 	this->endpc  = discovered.blocks.back().endpc;
@@ -245,6 +257,26 @@ WasmProgram<W>::WasmProgram(const TransBlocks<W>& discovered, Memory<W>& memory)
 		flag(target, (in.flow == CALL) ? (IS_TARGET | IS_CALLED) : IS_TARGET);
 	}
 
+	// Dyncalls that the table has, and calls to stubs with nothing but one: the
+	// caller makes those itself, and keeps its registers.
+	const auto table_dyncall = [&] (const Instr& in) {
+		return in.valid && in.length == 4 && Dyncall::valid(in.instr.whole)
+			&& in.instr.Itype.imm < dyncall_table_size;
+	};
+	for (size_t i = 0; i < instrs.size(); i++) {
+		auto& in = instrs[i];
+		if (in.flow == SEQUENTIAL && table_dyncall(in)) {
+			in.dyncall = in.instr.whole;
+		} else if (in.flow == CALL && in.instr.Itype.rd == REG_RA) {
+			const auto t = this->find(in.target);
+			if (t < 0 || size_t(t) + 1 >= instrs.size() || !table_dyncall(instrs[t])) continue;
+			const auto& ret = instrs[t + 1];
+			if (ret.valid && ret.flow == RETURN && ret.pc == instrs[t].next_pc()
+				&& ret.instr.Itype.rs1 == REG_RA && ret.instr.Itype.imm == 0)
+				in.dyncall = instrs[t].instr.whole;
+		}
+	}
+
 	this->divide();
 
 	// Entries: the start of a function, return addresses, jumps from another
@@ -253,7 +285,9 @@ WasmProgram<W>::WasmProgram(const TransBlocks<W>& discovered, Memory<W>& memory)
 		instrs[func.first].flags |= IS_ENTRY;
 	for (size_t i = 0; i < instrs.size(); i++) {
 		const auto& in = instrs[i];
-		if (in.flow == CALL || in.flow == CALL_REG) {
+		if (in.dyncall != 0) {
+			// Continues by itself
+		} else if (in.flow == CALL || in.flow == CALL_REG) {
 			flag(in.next_pc(), IS_ENTRY);
 		} else if (in.flow == BRANCH || in.flow == JUMP) {
 			const auto t = this->find(in.target);
@@ -399,12 +433,15 @@ private:
 		K_SYSCALL,
 		K_EBREAK,
 		K_FENCEI,
+		K_DYNCALL,  // A function in the dyncall table
 	};
 	struct Info {
 		uint64_t use = 0;
 		uint64_t def = 0;
 		uint64_t dirty = 0; // may have been written, before this instruction
 		uint64_t live = 0;  // read before being written, from this instruction
+		uint64_t args = 0;    // K_DYNCALL: stored for the function
+		uint64_t results = 0; // K_DYNCALL: loaded after it
 		uint32_t fraw = 0;  // F-registers accessed as 64 bits of memory
 		Kind kind = K_NORMAL;
 		// Loads and stores
@@ -459,6 +496,10 @@ private:
 	}
 	bool can_step(uint32_t i) const { return info[i].checks || info[i].atomic; }
 	uint64_t step_mask(uint32_t i) const { return info[i].writeback ? 0 : info[i].dirty; }
+	// What a dyncall leaves in locals, and has to be stored if it does not continue
+	uint64_t dyncall_mask(uint32_t i) const {
+		return info[i].writeback ? 0 : info[i].dirty & ~(info[i].args | info[i].def);
+	}
 
 	// --- Regions: the function itself (-1) and its loops ---
 	bool contains(int loop, uint32_t i) const {
@@ -596,7 +637,12 @@ private:
 	// not take part in the register allocation of the loop. One for each set of
 	// registers: store them, and optionally have the handler execute one
 	// instruction, which either raises an exception or completes the access.
-	uint32_t depth_stub(uint64_t mask, bool step) const { return depth_to(stub_ctl.at({ step, mask })); }
+	enum Stub : uint8_t {
+		STUB_LEAVE,
+		STUB_STEP,    // after the handler has executed one instruction
+		STUB_RETHROW, // with the exception of a dyncall
+	};
+	uint32_t depth_stub(uint64_t mask, Stub stub) const { return depth_to(stub_ctl.at({ stub, mask })); }
 
 	void unwind_at_full_depth() {
 		c.local_get(P_DEPTH); c.op(I32_EQZ); c.br_if(depth_exit());
@@ -620,8 +666,8 @@ private:
 	}
 	// The same for the PC in P_PC
 	void call_indirect() {
-		c.local_get(P_PC); c.i64_const(int64_t(program.basepc)); c.op(I64_SUB); c.local_tee(L_T0);
-		c.i64_const(int64_t(program.endpc - program.basepc)); c.op(I64_GE_U);
+		c.local_get(P_PC); c.global_get(GLOBAL_BEGIN); c.op(I64_SUB); c.local_tee(L_T0);
+		c.global_get(GLOBAL_SIZE); c.op(I64_GE_U);
 		if_();
 			c.local_get(P_PC); c.i64_const(1); c.op(I64_OR); c.local_set(P_PC);
 			c.br(depth_exit());
@@ -631,19 +677,19 @@ private:
 		call_arguments();
 		push_lookup(L_T0);
 		c.i32_load16_u(offsetof(WasmLookup, function));
-		c.call_indirect(TYPE_FUNC);
+		c.call_indirect(TYPE_FUNC, TABLE_MODULE);
 		c.local_set(P_PC); c.local_set(P_IC);
 	}
-	// The address of the WasmLookup for an offset into the program: there is
+	// The address of the WasmLookup for an offset from GLOBAL_BEGIN: there is
 	// one for every two bytes of code.
 	void push_lookup(uint32_t offset) {
-		c.global_get(0); c.local_get(offset); c.op(I32_WRAP_I64);
+		c.global_get(GLOBAL_LOOKUP); c.local_get(offset); c.op(I32_WRAP_I64);
 		c.i32_const(1); c.op(I32_SHL); c.op(I32_ADD);
 	}
 	void check_limit(uint32_t i, address_t pc) {
 		set_pc(pc | 1);
 		c.local_get(P_IC); c.local_get(P_LIMIT); c.op(I64_GE_U);
-		c.br_if(depth_stub(info[i].dirty, false));
+		c.br_if(depth_stub(info[i].dirty, STUB_LEAVE));
 	}
 	void jump(uint32_t i, address_t target, bool conditional);
 	void jump_register(uint32_t i);
@@ -734,6 +780,7 @@ private:
 	void finish_callback(uint32_t i);
 	void emit_callback(uint32_t i);
 	void emit_simple(uint32_t i);
+	void emit_dyncall(uint32_t i);
 
 	// --- Arithmetic helpers ---
 	void bin64(unsigned rd, unsigned rs1, unsigned rs2, uint8_t op) {
@@ -782,7 +829,7 @@ private:
 	std::vector<uint32_t> table; // possible targets of indirect jumps
 	std::vector<uint8_t> opened; // labels that end a block
 	std::vector<size_t> label_ctl;
-	std::map<std::pair<bool, uint64_t>, size_t> stub_ctl;
+	std::map<std::pair<Stub, uint64_t>, size_t> stub_ctl;
 	uint64_t written = 0;
 	uint64_t end_dirty = 0;      // after the last instruction
 	std::array<uint8_t, 32> seen {};
@@ -802,6 +849,21 @@ void WasmEmitter<W>::analyze_instruction(const Instr& in, Info& mi)
 	const auto instr = in.instr;
 	if (!in.valid) {
 		mi.kind = K_CALLBACK;
+		return;
+	}
+	if (in.dyncall != 0) {
+		mi.kind = K_DYNCALL;
+		for (unsigned r = 10; r < 10 + Dyncall::outputs(in.dyncall); r++) mi.results |= ireg(r);
+		for (unsigned r = 10; r < 10 + Dyncall::inputs(in.dyncall); r++) mi.args |= ireg(r);
+		if (Dyncall::floats(in.dyncall)) {
+			mi.results |= freg_bit(REG_FA0) | freg_bit(REG_FA0 + 1);
+			for (unsigned r = REG_FA0; r < REG_FA0 + 8; r++) mi.args |= freg_bit(r);
+		}
+		// The function may leave its results alone, and may call back into the
+		// guest, which begins its stack at SP.
+		mi.args |= mi.results | ireg(REG_SP);
+		mi.def = mi.results;
+		if (in.flow == Program::CALL) mi.def |= ireg(REG_RA);
 		return;
 	}
 	if (in.flow != Program::SEQUENTIAL) {
@@ -1060,6 +1122,8 @@ void WasmEmitter<W>::analyze()
 		}
 		mi.use &= cached;
 		mi.def &= cached;
+		mi.args &= cached;
+		mi.results &= cached;
 		written |= mi.def;
 		uses_memory |= mi.memory;
 	}
@@ -1069,11 +1133,13 @@ void WasmEmitter<W>::analyze()
 	if (use_arena && !masked_arena)
 		this->analyze_memory();
 	this->analyze_registers(false);
-	std::set<uint64_t> exits;
+	std::set<uint64_t> exits, dyncall_exits;
 	uint32_t stores = 0;
 	for (uint32_t i = 0; i < count; i++) {
 		if (can_step(i) && exits.insert(info[i].dirty).second)
 			stores += __builtin_popcountll(info[i].dirty);
+		if (info[i].kind == K_DYNCALL && dyncall_exits.insert(dyncall_mask(i)).second)
+			stores += 2 * __builtin_popcountll(dyncall_mask(i));
 	}
 	if (stores > WASM_EXIT_STORES_MAX)
 		this->analyze_registers(true);
@@ -1202,7 +1268,7 @@ void WasmEmitter<W>::analyze_memory()
 			mi.bias = ch.bias;
 			mi.offset = mi.imm - ch.bias;
 		}
-		if (is_sync(i) && mi.kind != K_SIMPLE) checked.fill({});
+		if ((is_sync(i) && mi.kind != K_SIMPLE) || mi.kind == K_DYNCALL) checked.fill({});
 		for (unsigned r = 1; r < 32; r++)
 			if (mi.def & ireg(r)) checked[r] = {};
 	}
@@ -1227,11 +1293,13 @@ void WasmEmitter<W>::analyze_registers(bool writeback)
 			auto& mi = info[i];
 			cur |= incoming[i];
 			mi.dirty = cur;
-			if (writeback && can_step(i) && __builtin_popcountll(cur) >= WASM_WRITEBACK_REGISTERS)
+			if (writeback && (can_step(i) || mi.kind == K_DYNCALL) && __builtin_popcountll(cur) >= WASM_WRITEBACK_REGISTERS)
 				mi.writeback = true;
 			if (mi.writeback) cur = 0;
 			if (is_sync(i)) {
 				cur = 0;
+			} else if (mi.kind == K_DYNCALL) {
+				cur &= ~(mi.args | mi.def);
 			} else if (mi.kind == K_FLOW) {
 				if (instrs[i].flow == Program::BRANCH || instrs[i].flow == Program::JUMP) {
 					if (const auto t = local_target(instrs[i].target); t >= 0) flow_to(t);
@@ -1256,6 +1324,8 @@ void WasmEmitter<W>::analyze_registers(bool writeback)
 			auto& mi = info[i];
 			uint64_t live;
 			if (mi.kind == K_SIMPLE) {
+				live = (next & ~mi.def) | mi.dirty;
+			} else if (mi.kind == K_DYNCALL) {
 				live = (next & ~mi.def) | mi.dirty;
 			} else if (is_sync(i)) {
 				live = (mi.dirty & ~mi.def) | mi.use;
@@ -1302,10 +1372,14 @@ WasmFuncOutput WasmEmitter<W>::emit()
 	for (uint32_t i = 0; i < count; i++) {
 		if (can_step(i) || (!compressed_enabled && (is_flow(i, Program::CALL_REG)
 			|| is_flow(i, Program::JUMP_REG) || is_flow(i, Program::RETURN))))
-			stub_ctl[{ true, step_mask(i) }] = 0;
+			stub_ctl[{ STUB_STEP, step_mask(i) }] = 0;
 		if (is_flow(i, Program::JUMP_REG) || ((is_flow(i, Program::BRANCH) || is_flow(i, Program::JUMP))
 			&& local_target(instrs[i].target) >= 0 && instrs[i].target <= instrs[i].pc))
-			stub_ctl[{ false, info[i].dirty }] = 0;
+			stub_ctl[{ STUB_LEAVE, info[i].dirty }] = 0;
+		if (info[i].kind == K_DYNCALL) {
+			stub_ctl[{ STUB_LEAVE, dyncall_mask(i) }] = 0;
+			stub_ctl[{ STUB_RETHROW, dyncall_mask(i) }] = 0;
+		}
 	}
 	for (auto& [key, index] : stub_ctl) {
 		c.block(); index = push(CTL_BLOCK);
@@ -1337,9 +1411,14 @@ WasmFuncOutput WasmEmitter<W>::emit()
 	}
 	for (auto it = stub_ctl.rbegin(); it != stub_ctl.rend(); ++it) {
 		pop_end();
-		const auto [step, mask] = it->first;
+		const auto [stub, mask] = it->first;
 		store_registers(mask);
-		if (step) {
+		if (stub == STUB_RETHROW) {
+			c.local_get(P_CPU); c.call(IMP_RETHROW);
+			c.unreachable();
+			continue;
+		}
+		if (stub == STUB_STEP) {
 			c.local_get(P_CPU); c.local_get(P_PC); c.local_get(P_IC);
 			c.call(IMP_STEP);
 			c.i64_const(1); c.op(I64_OR); c.local_set(P_PC);
@@ -1397,7 +1476,7 @@ void WasmEmitter<W>::emit_dispatch(int region)
 		for (const auto t : inner)
 			if (instrs[t].flags & Program::IS_ENTRY) live |= info[t].live;
 		load_registers(live);
-		c.local_get(P_PC); c.i64_const(int64_t(program.basepc)); c.op(I64_SUB); c.local_set(L_T0);
+		c.local_get(P_PC); c.global_get(GLOBAL_BEGIN); c.op(I64_SUB); c.local_set(L_T0);
 		push_lookup(L_T0);
 		c.i32_load16_u(offsetof(WasmLookup, label)); c.local_set(L_LABEL);
 		branch_table(L_LABEL, targets);
@@ -1510,7 +1589,7 @@ void WasmEmitter<W>::jump_register(uint32_t i)
 		c.local_get(P_IC); c.local_get(P_LIMIT); c.op(I64_GE_U);
 		if_();
 			c.local_get(P_PC); c.i64_const(1); c.op(I64_OR); c.local_set(P_PC);
-			c.br(depth_stub(info[i].dirty, false));
+			c.br(depth_stub(info[i].dirty, STUB_LEAVE));
 		end_if();
 	}
 	if (!targets.empty()) {
@@ -1518,7 +1597,7 @@ void WasmEmitter<W>::jump_register(uint32_t i)
 		c.local_get(P_PC); c.i64_const(int64_t(instrs[0].pc)); c.op(I64_SUB);
 		c.i64_const(int64_t(size)); c.op(I64_LT_U);
 		if_();
-			c.local_get(P_PC); c.i64_const(int64_t(program.basepc)); c.op(I64_SUB); c.local_set(L_T0);
+			c.local_get(P_PC); c.global_get(GLOBAL_BEGIN); c.op(I64_SUB); c.local_set(L_T0);
 			push_lookup(L_T0);
 			c.i32_load16_u(offsetof(WasmLookup, label)); c.local_set(L_LABEL);
 			for (auto& target : targets) target.second = depth_to(target.second);
@@ -1551,7 +1630,7 @@ void WasmEmitter<W>::step_instruction(uint32_t i)
 {
 	add_counter(icount);
 	set_pc(instrs[i].pc);
-	c.br(depth_stub(step_mask(i), true));
+	c.br(depth_stub(step_mask(i), STUB_STEP));
 }
 
 template <int W>
@@ -1630,6 +1709,41 @@ void WasmEmitter<W>::emit_simple(uint32_t i)
 	out.fallbacks++;
 }
 
+// Call the function in the dyncall table, which is only written before programs
+// run. Registers that are not its arguments or results stay in their locals.
+template <int W>
+void WasmEmitter<W>::emit_dyncall(uint32_t i)
+{
+	const auto& in = instrs[i];
+	const auto& mi = info[i];
+	const uint32_t index = in.dyncall >> 20;
+	const bool stub = in.flow == Program::CALL;
+	if (stub) icount += 2; // The dyncall and the return
+	flush_counter();
+	store_registers(mi.writeback ? mi.dirty : (mi.dirty & mi.args));
+	if (stub) { // Also for the backtrace
+		c.i64_const(int64_t(in.next_pc())); c.local_set(xlocal(REG_RA));
+		store_registers(ireg(REG_RA));
+	}
+	c.local_get(P_CPU); c.local_get(P_IC); c.i64_store(layout.counter_off);
+	c.local_get(P_CPU); c.i64_const(int64_t(stub ? in.target : in.pc)); c.i64_store(layout.pc_off);
+
+	c.local_get(P_CPU);
+	if (layout.machine_off != 0) { c.i32_const(layout.machine_off); c.op(I32_ADD); }
+	c.i32_const(index);
+	c.i32_const(int32_t(layout.dyncalls)); c.i32_load(0); c.i32_load(index * sizeof(uint32_t));
+	c.call_indirect(TYPE_DYNCALL, TABLE_HOST);
+	c.br_if(depth_stub(dyncall_mask(i), STUB_RETHROW));
+
+	// The function can add to the counter, and lower the limit to stop the machine
+	c.local_get(P_CPU); c.i64_load(layout.counter_off); c.local_set(P_IC);
+	set_pc(in.next_pc() | 1);
+	c.local_get(P_CPU); c.i64_load(layout.counter_off + 8); c.local_get(P_LIMIT); c.op(I64_LT_U);
+	c.br_if(depth_stub(dyncall_mask(i), STUB_LEAVE));
+	load_arena();
+	load_registers(mi.results & ((i + 1 < count) ? info[i + 1].live : 0));
+}
+
 template <int W>
 void WasmEmitter<W>::emit_atomic(uint32_t i)
 {
@@ -1695,6 +1809,9 @@ void WasmEmitter<W>::emit_instruction(uint32_t i)
 	case K_EBREAK:
 	case K_FENCEI:
 		emit_callback(i);
+		return;
+	case K_DYNCALL:
+		emit_dyncall(i);
 		return;
 	case K_FLOW:
 		break;
@@ -2329,7 +2446,7 @@ static void wasm_module_header(wasm::Buffer& m)
 
 // Look up the function for a PC and call it, until there is something for the
 // dispatch to do. Functions return here when they do not return to a caller.
-static Code wasm_enter_function(const WasmLayout& layout, uint64_t basepc, uint64_t endpc)
+static Code wasm_enter_function(const WasmLayout& layout, uint64_t begin, uint64_t end)
 {
 	enum : uint32_t { SRET, CPU, IC, MAX, PC, LIMIT, OFFSET, INDEX };
 	Code c;
@@ -2346,17 +2463,17 @@ static Code wasm_enter_function(const WasmLayout& layout, uint64_t basepc, uint6
 	c.select(); c.local_set(LIMIT);
 	c.block();
 	c.loop();
-		c.local_get(PC); c.i64_const(int64_t(basepc)); c.op(I64_SUB); c.local_tee(OFFSET);
-		c.i64_const(int64_t(endpc - basepc)); c.op(I64_GE_U);
+		c.local_get(PC); c.i64_const(int64_t(begin)); c.op(I64_SUB); c.local_tee(OFFSET);
+		c.i64_const(int64_t(end - begin)); c.op(I64_GE_U);
 		c.br_if(1);
-		c.global_get(0); c.local_get(OFFSET); c.op(I32_WRAP_I64);
+		c.global_get(GLOBAL_LOOKUP); c.local_get(OFFSET); c.op(I32_WRAP_I64);
 		c.i32_const(1); c.op(I32_SHL); c.op(I32_ADD);
 		c.i32_load16_u(offsetof(WasmLookup, function)); c.local_tee(INDEX);
 		c.op(I32_EQZ);
 		c.br_if(1);
 		c.local_get(CPU); c.local_get(IC); c.local_get(LIMIT); c.local_get(PC);
 		c.i32_const(WASM_CALL_DEPTH); c.local_get(INDEX);
-		c.call_indirect(TYPE_FUNC);
+		c.call_indirect(TYPE_FUNC, TABLE_MODULE);
 		c.local_set(PC); c.local_set(IC);
 		c.local_get(PC); c.op(I32_WRAP_I64); c.i32_const(1); c.op(I32_AND);
 		c.br_if(1);
@@ -2373,7 +2490,7 @@ static Code wasm_enter_function(const WasmLayout& layout, uint64_t basepc, uint6
 }
 
 static std::vector<uint8_t> wasm_module_bytes(std::vector<WasmFuncOutput>& functions,
-	unsigned first, unsigned count, const Code& enter, uint32_t lookup, uint32_t hash)
+	unsigned first, unsigned count, const Code& enter, uint32_t lookup, uint64_t begin, uint64_t end, uint32_t hash)
 {
 	wasm::Buffer m;
 	wasm_module_header(m);
@@ -2390,11 +2507,13 @@ static std::vector<uint8_t> wasm_module_bytes(std::vector<WasmFuncOutput>& funct
 		wasm_functype(s, { I32, I64, I64 }, { I64 });           // TYPE_STEP
 		wasm_functype(s, { F32, F32, F32 }, { F32 });           // TYPE_FMA32
 		wasm_functype(s, { F64, F64, F64 }, { F64 });           // TYPE_FMA64
+		wasm_functype(s, { I32 }, {});                          // TYPE_RETHROW
+		wasm_functype(s, { I32, I32 }, { I32 });                // TYPE_DYNCALL
 		m.section(SEC_TYPE, s);
 	}
-	{ // Omit the table import so the shared table does not retain this instance.
+	{
 		wasm::Buffer s;
-		s.u32(IMP_COUNT + 1);
+		s.u32(IMP_COUNT + 2);
 		wasm_import_func(s, "api", "load", TYPE_LOAD);
 		wasm_import_func(s, "api", "store", TYPE_STORE);
 		wasm_import_func(s, "api", "syscall", TYPE_SYSCALL);
@@ -2403,6 +2522,9 @@ static std::vector<uint8_t> wasm_module_bytes(std::vector<WasmFuncOutput>& funct
 		wasm_import_func(s, "api", "step", TYPE_STEP);
 		wasm_import_func(s, "api", "fma32", TYPE_FMA32);
 		wasm_import_func(s, "api", "fma64", TYPE_FMA64);
+		wasm_import_func(s, "api", "rethrow", TYPE_RETHROW);
+		// TABLE_HOST, where dyncalls find their functions without a detour
+		s.name("env"); s.name("table"); s.u8(0x01); s.u8(FUNCREF); s.u8(0x00); s.u32(0);
 #ifdef __EMSCRIPTEN_SHARED_MEMORY__
 		// Importing shared memory requires a shared declaration with a maximum.
 		s.name("env"); s.name("memory"); s.u8(0x02); s.u8(0x03); s.u32(0); s.u32(65536);
@@ -2419,15 +2541,17 @@ static std::vector<uint8_t> wasm_module_bytes(std::vector<WasmFuncOutput>& funct
 		for (unsigned i = 0; i < count; i++) s.u32(TYPE_FUNC);
 		m.section(SEC_FUNCTION, s);
 	}
-	{ // The table that guest addresses are looked up in, private to the module
+	{ // TABLE_MODULE
 		wasm::Buffer s;
 		s.u32(1); s.u8(FUNCREF); s.u8(0x01); s.u32(count + 1); s.u32(count + 1);
 		m.section(SEC_TABLE, s);
 	}
-	{ // Global 0: the address of the lookup array
+	{ // See WasmGlobal
 		wasm::Buffer s;
-		s.u32(1); s.u8(I32); s.u8(0x00);
-		s.u8(0x41); s.s32(int32_t(lookup)); s.u8(0x0B);
+		s.u32(3);
+		s.u8(I32); s.u8(0x00); s.u8(0x41); s.s32(int32_t(lookup)); s.u8(0x0B);
+		s.u8(I64); s.u8(0x00); s.u8(0x42); s.s64(int64_t(begin)); s.u8(0x0B);
+		s.u8(I64); s.u8(0x00); s.u8(0x42); s.s64(int64_t(end - begin)); s.u8(0x0B);
 		m.section(SEC_GLOBAL, s);
 	}
 	{ // One export, placed in the function table of the program by the linker
@@ -2438,8 +2562,9 @@ static std::vector<uint8_t> wasm_module_bytes(std::vector<WasmFuncOutput>& funct
 	}
 	{ // Table elements
 		wasm::Buffer s;
-		s.u32(1); s.u32(0);
+		s.u32(1); s.u32(2); s.u32(TABLE_MODULE); // (2: with a table index)
 		s.u8(0x41); s.s32(0); s.u8(0x0B);
+		s.u8(0x00); // funcref
 		s.u32(count + 1);
 		s.u32(FN_LEAVE);
 		for (unsigned i = 0; i < count; i++) s.u32(FN_FIRST + i);
@@ -2479,7 +2604,7 @@ static WasmModuleOutput wasm_emit_module(const MachineOptions<W>& options, Trans
 	Memory<W>& memory, const WasmLayout& layout, uint32_t hash)
 {
 	WasmModuleOutput result;
-	const WasmProgram<W> program(discovered, memory);
+	const WasmProgram<W> program(discovered, memory, layout.dyncall_table_size);
 	std::vector<WasmFuncOutput> functions;
 	functions.reserve(program.functions.size());
 	for (unsigned i = 0; i < program.functions.size(); i++) {
@@ -2490,7 +2615,6 @@ static WasmModuleOutput wasm_emit_module(const MachineOptions<W>& options, Trans
 	result.functions = functions.size();
 	result.instructions = program.instrs.size();
 
-	const Code enter = wasm_enter_function(layout, program.basepc, program.endpc);
 	unsigned first = 0;
 	while (first < result.functions) {
 		unsigned count = 0;
@@ -2504,23 +2628,25 @@ static WasmModuleOutput wasm_emit_module(const MachineOptions<W>& options, Trans
 			count++;
 		}
 		WasmModuleChunk chunk;
-		chunk.lookup.resize((program.endpc - program.basepc) >> 1);
 		const auto begin = program.functions[first].first, end = program.functions[first + count - 1].last;
+		const uint64_t begin_pc = program.instrs[begin].pc, end_pc = program.instrs[end - 1].next_pc();
+		chunk.lookup.resize((end_pc - begin_pc) >> 1);
 		for (auto i = begin; i < end; i++) {
 			const auto& in = program.instrs[i];
 			if (!(in.flags & WasmProgram<W>::IS_ENTRY)) continue;
-			chunk.lookup[(in.pc - program.basepc) >> 1].function = in.function - first + 1;
+			chunk.lookup[(in.pc - begin_pc) >> 1].function = in.function - first + 1;
 			result.mappings.push_back({ in.pc, unsigned(result.chunks.size()) });
 		}
 		for (unsigned f = first; f < first + count; f++) {
 			uint16_t number = 0;
 			for (const auto label : functions[f].labels) {
 				const auto& in = program.instrs[program.functions[f].first + label];
-				chunk.lookup[(in.pc - program.basepc) >> 1].label = ++number;
+				chunk.lookup[(in.pc - begin_pc) >> 1].label = ++number;
 			}
 		}
-		chunk.bytes = wasm_module_bytes(functions, first, count, enter,
-			uint32_t(uintptr_t(chunk.lookup.data())), hash);
+		chunk.bytes = wasm_module_bytes(functions, first, count,
+			wasm_enter_function(layout, begin_pc, end_pc),
+			uint32_t(uintptr_t(chunk.lookup.data())), begin_pc, end_pc, hash);
 		for (unsigned i = first; i < first + count; i++)
 			functions[i] = {};
 		result.chunks.push_back(std::move(chunk));
@@ -2641,6 +2767,9 @@ static void rvw_execute_simple(CPU<W>* cpu, uint32_t instr, uint32_t handler, ui
 	DecoderData<W>::get_handlers()[handler](*cpu, rv32i_instruction{instr});
 }
 
+template <int W>
+static void rvw_rethrow(CPU<W>* cpu) { cpu->rethrow_dyncall(); }
+
 [[maybe_unused]] static float  rvw_fma32(float a, float b, float c) { return std::fma(a, b, c); }
 [[maybe_unused]] static double rvw_fma64(double a, double b, double c) { return std::fma(a, b, c); }
 
@@ -2664,7 +2793,7 @@ EM_JS(int, rvw_place_module, (const uint8_t* bytes, uint32_t len, uint32_t slot,
 			' is taken on this thread (table length ' + length + ')');
 		return -1;
 	}
-	const names = ['load', 'store', 'syscall', 'execute', 'execute_simple', 'step', 'fma32', 'fma64'];
+	const names = ['load', 'store', 'syscall', 'execute', 'execute_simple', 'step', 'fma32', 'fma64', 'rethrow'];
 	const api = {};
 	for (let i = 0; i < nimports; i++)
 		api[names[i]] = wasmTable.get(HEAPU32[(imports >> 2) + i]);
@@ -2673,7 +2802,7 @@ EM_JS(int, rvw_place_module, (const uint8_t* bytes, uint32_t len, uint32_t slot,
 	try {
 		// WebAssembly.Module requires a buffer backed by unshared memory.
 		const module = new WebAssembly.Module(HEAPU8.slice(bytes, bytes + len));
-		instance = new WebAssembly.Instance(module, { env: { memory: wasmMemory }, api: api });
+		instance = new WebAssembly.Instance(module, { env: { memory: wasmMemory, table: wasmTable }, api: api });
 	} catch (e) {
 		err('libriscv: WebAssembly translation failed to link: ' + e);
 		return -1;
@@ -2896,6 +3025,9 @@ void CPU<W>::wasm_translate(const MachineOptions<W>& options,
 	layout.counter_off = uintptr_t(&m.get_counters().first) - cpu_addr;
 	if (uintptr_t(&m.get_counters().second) != uintptr_t(&m.get_counters().first) + 8)
 		throw MachineException(INVALID_PROGRAM, "wasm translator: unexpected counter layout");
+	layout.machine_off = uintptr_t(&m) - cpu_addr;
+	layout.dyncalls = uint32_t(uintptr_t(&Machine<W>::dyncall_table_ref()));
+	layout.dyncall_table_size = options.dyncall_table_size;
 #ifdef __EMSCRIPTEN__
 	layout.fused_madd = rvw_has_fused_madd();
 #else
@@ -2970,6 +3102,7 @@ void CPU<W>::wasm_translate(const MachineOptions<W>& options,
 		uint32_t(uintptr_t(&rvw_step<W>)),
 		uint32_t(uintptr_t(&rvw_fma32)),
 		uint32_t(uintptr_t(&rvw_fma64)),
+		uint32_t(uintptr_t(&rvw_rethrow<W>)),
 	};
 	auto linked = std::make_shared<WasmLinkedTranslation>(shared_module, imports, options.verbose_loader);
 	if (!linked->attach())
