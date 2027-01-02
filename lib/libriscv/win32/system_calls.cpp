@@ -1,5 +1,6 @@
 #include <libriscv/machine.hpp>
 
+#include <cerrno>
 #include <libriscv/threads.hpp>
 #include <chrono>
 #include <cstdint>
@@ -820,20 +821,19 @@ static void syscall_getrandom(Machine<W>& machine)
 
 	std::array<uint8_t, 256> buffer;
 	if (g_len > buffer.size()) {
-		machine.set_result(-1);
+		machine.set_result(-EINVAL);
 		return;
 	}
-	const size_t need = std::min((size_t)g_len, buffer.size());
+	const size_t need = static_cast<size_t>(g_len);
 	for (size_t i = 0; i < need; ++i) {
 		buffer[i] ^= rand() & 0xFF; // XXX: Not secure
 	}
-	const ssize_t result = need;
-	if (result > 0) {
-		machine.copy_to_guest(g_addr, buffer.data(), result);
+	if (need > 0) {
+		machine.copy_to_guest(g_addr, buffer.data(), need);
 		// getrandom() is a slow syscall, penalize it
-		machine.penalize(20'000 * result); // 20K insn per byte
+		machine.penalize(20'000 * need); // 20K insn per byte
 	}
-	machine.set_result(result);
+	machine.set_result(need);
 
 	if constexpr (verbose_syscalls) {
 		printf("SYSCALL getrandom(addr=0x%lX, len=%ld) = %ld\n",
